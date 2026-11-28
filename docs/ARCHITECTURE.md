@@ -53,6 +53,20 @@ zadnjih 7 dni) ter doda sledilce in aktivnost ekipe (skeni po clanu, iz `tickets
 dobi neobvezen `?range=week|month|year` -> `series` (dnevni/mesecni kosi grafa prodaje) in
 `events[].interested_count` (iz `event_interest`, migracija 020); brez `range` je odgovor nespremenjen.
 
+## Analiza dogodka: `GET /business/events/:id/analytics` (#444, 28. 11. 2026)
+Vloge: `owner`, `manager` (`requireClub`); vratar, natakar in uporabnik brez kluba 403, tuj ali neobstojec dogodek 404, neveljaven `:id` 400.
+Modul `analitika_dogodka.js`. **Samo agregati:** brez e-naslovov in imen kupcev/imetnikov/gostov/rezervacij; edina imena so uporabniska imena
+TRENUTNIH clanov ekipe v `entries_by_staff` (isto kot `GET /business/team/:userId/scans`). Samo pravi promet (`SQL_PRAVO_NAROCILO`,
+status paid/partially_refunded); guest lista ni prodaja (I24, je samo v `guest_list`); miza (`table_id`) je v `revenue.tables_gross_cents`/`vip`, ne v `tickets.sold`.
+**Vrata ne smejo cutiti analize:** glavni `pool` (nikoli `skenPool`), vse poizvedbe ZAPOREDNO na eni povezavi v `BEGIN READ ONLY` + `SET LOCAL statement_timeout = 4000`
+(57014 -> 503 `analytics_timeout`, `Retry-After: 30`), predpomnilnik v procesu `ANALITIKA_PREDPOMNILNIK_MS` (privzeto 60 s, najvec 200 vnosov) po kljucu
+`klub:dogodek` (single-flight, 404 in napake se ne hranijo). Test: `_testi/test_analitika_dogodka.js` (vbrizgana ura, stevec povezav, brez cakanja).
+Oblika (D2 iz #444) z odstopanji: `tickets.capacity` samo ce ima dogodek `capacity`; `vip` samo ce je VIP vklopljen ali ima rezervacije; `guest_list` samo ce obstaja
+vstopnica guest liste; `promo` ima SAMO `orders` (`discount_cents` ni, ker promo koda ne spremeni zneska, I61); `refunded_cents` so vracila pri se veljavnih
+(paid/partially_refunded) narocilih, `tickets.refunded` pa so vse vrnjene navadne vstopnice. `tickets.sold` = navadne vstopnice v stanju valid/used (vrnjene ne);
+`entries_by_slot` steje VSE vstope pravih narocil dogodka (tudi mize in guest lista, to so ljudje na vratih), zato je lahko vsota vstopov vecja od `tickets.checked_in`.
+Dnevi in sloti so v `Europe/Ljubljana` (dnevi) oz. UTC ISO (sloti); `sales_by_day` od prve prodaje do konca dogodka (ali danes), najvec 60 dni; sloti najvec 400.
+
 ## VIP mize s tlorisom (migracija 025, 1. 10. 2026)
 
 Klub enkrat nastavi **tloris** (`clubs.floor_plan` JSONB: mreža `width` x `height` celic 8–40, elementi `bar | stage | dj |
