@@ -6,41 +6,110 @@
  * TRENUTNIH clanov ekipe pri vstopih po clanu (isto kot GET /business/team/:userId/scans).
  *
  * Zanesljivost (Martin 1. 10.): vrata ne smejo cutiti analize.
- *  - GLAVNI pool, nikoli skenPool. Vse poizvedbe tecejo ZAPOREDNO na ENI povezavi v READ ONLY transakciji z
- *    `SET LOCAL statement_timeout` (glavni pool ga nima): ena analiza zaseda najvec eno povezavo, najvec nekaj sekund.
+ *  - GLAVNI pool, nikoli skenPool. Vse poizvedbe (12 poizvedb) tecejo ZAPOREDNO na ENI povezavi v READ ONLY REPEATABLE READ transakciji z
+ *    `SET LOCAL statement_timeout` in `idle_in_transaction_session_timeout` (glavni pool ju nima), vsaka z odjemalskim rokom (povezava, ki ne
+ *    odgovori, se zavrze). Semafor: najvec `hkrati` (ANALITIKA_HKRATI, privzeto 2) hkratnih analiz v procesu, cakanje 2 s, nato 503 analytics_busy.
  *  - Predpomnilnik v procesu (privzeto 60 s) po kljucu klub:dogodek. Kljuc vkljucuje klub, zato tuj klub nikoli ne dobi
  *    odgovora drugega kluba (in dogodek drugega kluba je 404 se pred predpomnilnikom). Samo uspesni odgovori; 404 in napake
- *    se ne hranijo. Single-flight: hkratni zahtevki za isti kljuc sprozijo eno izracunavanje. Najvec NAJVEC_KLJUCEV vnosov.
+ *    se ne hranijo (izjema: po 57014 si kljuc zapomni napaka 30 s, skladno z Retry-After: 30). Single-flight: hkratni zahtevki za isti kljuc sprozijo eno izracunavanje. Najvec NAJVEC_KLJUCEV vnosov.
  *  - Ura je vbrizgljiva (`ura`), da test predpomnilnika ni odvisen od casa.
  */
 const SLOT_SEKUND = 900;            // 15 min
 const NAJVEC_SLOTOV = 400;          // zascita pred izrojenimi casi vstopa (npr. ura vstopa pred tednom): ~4 dni
 const NAJVEC_DNI = 60;
 const NAJVEC_KLJUCEV = 200;
-const MEJA_MS = 4000;
+const MEJA_MS = 4000;               // statement_timeout na strezniku (12 poizvedb, vsaka po indeksu; v praksi nekaj ms do nekaj 10 ms)
+const MIRUJOCA_MS = 5000;           // idle_in_transaction_session_timeout: odjemalec, ki umre sredi analize, ne drzi transakcije
 const PAS = "Europe/Ljubljana";
 
 const DAN_FORMAT = new Intl.DateTimeFormat("en-CA", { timeZone: PAS, year: "numeric", month: "2-digit", day: "2-digit" });
 function danLj(ms) { return DAN_FORMAT.format(new Date(ms)); }   // YYYY-MM-DD po ljubljanskem casu
 function danPlus(dan, n) { const d = new Date(dan + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
 function stDni(od, do_) { return Math.round((Date.parse(do_ + "T00:00:00Z") - Date.parse(od + "T00:00:00Z")) / 86400000); }
+function napaka(koda, sporocilo) { return Object.assign(new Error(sporocilo), { code: koda }); }
 
-function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, najvecKljucev = NAJVEC_KLJUCEV }) {
+/**
+ * Kode napak, ki jih pot preslika v 503: "57014" (statement_timeout na strezniku), "ANALITIKA_ROK" (odjemalski rok: povezava ne odgovori),
+ * "ANALITIKA_ZASEDENO" (semafor ali cakanje na isti izracun predolgo).
+ * Parametri za teste: `ura`, `mejaMs`, `odjemalecMs`, `hkrati`, `semaforMs`, `cakanjeMs`, `napakaMs`.
+ */
+function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, najvecKljucev = NAJVEC_KLJUCEV,
+  mejaMs = MEJA_MS, odjemalecMs = mejaMs + 1000, hkrati = 2, semaforMs = 2000, cakanjeMs = semaforMs + odjemalecMs + 1000, napakaMs = 30000 }) {
   const vnosi = new Map();   // kljuc -> { doKdaj, odgovor }; vrstni red vstavljanja = najdlje neuporabljen prvi
   const vLetu = new Map();   // kljuc -> obljuba (single-flight)
+  const napake = new Map();  // kljuc -> doKdaj: po 57014 isti kljuc nekaj casa ne sprozi nove poizvedbe (Retry-After 30)
   let rod = 0;
   const stat = { zadetki: 0, izracuni: 0 };
 
+  // Semafor: najvec `hkrati` hkratnih analiz v procesu (vsaka drzi eno povezavo glavnega poola, ki jo delita nakup in strani). Cakanje najvec semaforMs.
+  let zasedeno = 0;
+  const cakajoci = [];
+  function semaforVstopi() {
+    if (zasedeno < hkrati) { zasedeno++; return Promise.resolve(); }
+    return new Promise((resolve, reject) => {
+      const vnos = { resolve, rok: null };
+      vnos.rok = setTimeout(() => { const i = cakajoci.indexOf(vnos); if (i >= 0) cakajoci.splice(i, 1); reject(napaka("ANALITIKA_ZASEDENO", "analitika: preveliko stevilo hkratnih analiz")); }, semaforMs);
+      cakajoci.push(vnos);
+    });
+  }
+  function semaforIzstopi() {
+    const n = cakajoci.shift();
+    if (n) { clearTimeout(n.rok); n.resolve(); } else zasedeno--;
+  }
+
   const PRAVO = `o.status IN ('paid','partially_refunded') AND o.guest_list_id IS NULL AND ${sqlPravo}`;
 
+  // Odjemalski rok vsake poizvedbe (kot admin_nadzor.js poizvedbaZRokom): na polodprti TCP povezavi bi `c.query` visel za vedno.
+  function poizvedbaZRokom(c, sql, params) {
+    return new Promise((resolve, reject) => {
+      const rok = setTimeout(() => reject(napaka("ANALITIKA_ROK", "analitika: poizvedba timed out (odjemalski rok)")), odjemalecMs);
+      let p;
+      try { p = params === undefined ? c.query(sql) : c.query(sql, params); } catch (e) { clearTimeout(rok); reject(e); return; }
+      Promise.resolve(p).then((r) => { clearTimeout(rok); resolve(r); }, (e) => { clearTimeout(rok); reject(e); });
+    });
+  }
+
   async function izracunaj(klub, id) {
-    const c = await pool.connect();
-    let uspeh = false;
+    await semaforVstopi();
+    let c = null, pokvarjena = false, koncano = false;
+    const naNapako = () => { pokvarjena = true; };
     try {
-      await c.query("BEGIN READ ONLY");
-      await c.query(`SET LOCAL statement_timeout = ${MEJA_MS}`);
+      c = await pool.connect();
+      c.on("error", naNapako);
+      // Vsa poizvedba (tudi vipOdgovor) gre skozi ovoj z rokom; po izteku roka se povezava zavrze, poznejsa poizvedba nanjo ne sme.
+      const q = (sql, params) => {
+        if (koncano) return Promise.reject(napaka("ANALITIKA_ROK", "analitika: povezava je zavrzena"));
+        return poizvedbaZRokom(c, sql, params).catch((e) => { if (e && e.code === "ANALITIKA_ROK") koncano = true; throw e; });
+      };
+      try {
+        // En krog do baze; REPEATABLE READ: vsi stavki vidijo isto sliko (stevila se ujemajo med seboj).
+        await q(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = ${mejaMs}; SET LOCAL idle_in_transaction_session_timeout = ${MIRUJOCA_MS}`);
+        const rez = await izracunajVTransakciji({ query: q }, klub, id);
+        await q("COMMIT");
+        return rez;
+      } catch (err) {
+        // Baza je odgovorila z napako (SQLSTATE, npr. 57014): povezava je ziva, ROLLBACK jo pocisti. Brez SQLSTATE (odjemalski rok,
+        // prekinjena povezava): povezava je mrtva ali visi, ROLLBACK bi visel se enkrat -> povezavo zavrzemo.
+        const koda = String((err && err.code) || "");
+        if (/^[0-9A-Z]{5}$/.test(koda) && /[0-9]/.test(koda) && !koncano) await poizvedbaZRokom(c, "ROLLBACK").catch(() => { pokvarjena = true; });
+        else pokvarjena = true;
+        throw err;
+      }
+    } finally {
+      try {
+        if (c) {
+          c.off("error", naNapako);
+          if (pokvarjena) c.on("error", () => {});   // pozen 'error' zavrzene povezave ne sme sesuti procesa
+          c.release(pokvarjena);
+        }
+      } finally { semaforIzstopi(); }
+    }
+  }
+
+  async function izracunajVTransakciji(c, klub, id) {
+    {
       const ev = await c.query("SELECT id, start_at, end_at, capacity, vip_enabled FROM events WHERE id = $1 AND club_id = $2", [id, klub]);
-      if (ev.rows.length === 0) { await c.query("COMMIT"); uspeh = true; return null; }
+      if (ev.rows.length === 0) return null;
       const e = ev.rows[0];
 
       // Narocila: samo pravi promet (testna in guest lista ven, I39/I24). Isti stanji in definicije kot GET /business/sales.
@@ -56,17 +125,23 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
                 COALESCE(SUM(o.quantity) FILTER (WHERE o.table_id IS NULL),0)::int AS regular_quantity,
                 COUNT(*) FILTER (WHERE o.table_id IS NULL)::int AS regular_orders,
                 COUNT(*) FILTER (WHERE o.guest_email IS NOT NULL)::int AS guest_checkout_orders,
-                COUNT(*) FILTER (WHERE o.promo_code_id IS NOT NULL)::int AS promo_orders
+                COUNT(*) FILTER (WHERE o.promo_code_id IS NOT NULL)::int AS promo_orders,
+                COUNT(*) FILTER (WHERE o.table_id IS NOT NULL)::int AS tables_sold
            FROM orders o WHERE o.event_id = $1 AND ${PRAVO}`, [id])).rows[0];
 
-      // Vstopnice po stanju. Navadne (brez mize in guest liste) so »sold«; guest lista posebej; vstopi (used) steje ves dogodek spodaj.
+      // Vracila (DECISIONS 2026-10-20 #310): VSA prava vracila, delna in polna (v celoti vrnjeno naročilo ima status 'refunded' in ni v PRAVO).
+      const vrac = (await c.query(
+        `SELECT COUNT(*)::int AS orders, COALESCE(SUM(o.refunded_cents),0)::int AS cents
+           FROM orders o WHERE o.event_id = $1 AND o.guest_list_id IS NULL AND ${sqlPravo} AND o.refunded_cents > 0`, [id])).rows[0];
+
+      // Vstopnice. »checked_in« = vstopljene navadne vstopnice pravih naročil paid/partially_refunded (kot »sold« iz /business/sales); vrnjene navadne
+      // vstopnice (status refunded, tudi pri v celoti vrnjenem naročilu) so v refunds.tickets; guest lista posebej (I24).
       const vst = (await c.query(
-        `SELECT COUNT(*) FILTER (WHERE o.guest_list_id IS NULL AND o.table_id IS NULL AND t.status IN ('valid','used'))::int AS sold,
-                COUNT(*) FILTER (WHERE o.guest_list_id IS NULL AND o.table_id IS NULL AND t.status = 'used')::int AS checked_in,
+        `SELECT COUNT(*) FILTER (WHERE o.guest_list_id IS NULL AND o.table_id IS NULL AND o.status IN ('paid','partially_refunded') AND t.status = 'used')::int AS checked_in,
                 COUNT(*) FILTER (WHERE o.guest_list_id IS NULL AND o.table_id IS NULL AND t.status = 'refunded')::int AS refunded,
                 COUNT(*) FILTER (WHERE o.guest_list_id IS NOT NULL AND t.status IN ('valid','used'))::int AS gl_tickets,
                 COUNT(*) FILTER (WHERE o.guest_list_id IS NOT NULL AND t.status = 'used')::int AS gl_checked_in
-           FROM tickets t JOIN orders o ON o.id = t.order_id
+           FROM tickets t JOIN orders o ON o.id = t.order_id AND o.event_id = $1
           WHERE t.event_id = $1 AND ${sqlPravo}`, [id])).rows[0];
 
       // Prodaja po dnevih (ljubljanski dan, created_at kot v /business/sales). Dnevi brez prodaje se dopolnijo spodaj.
@@ -79,14 +154,14 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
       // Vstopi po 15 min (used_at): vse vstopnice pravega prometa tega dogodka (tudi mize in guest lista: to so ljudje na vratih).
       const slotiR = (await c.query(
         `SELECT (floor(extract(epoch FROM t.used_at) / ${SLOT_SEKUND}) * ${SLOT_SEKUND})::bigint AS s, COUNT(*)::int AS n
-           FROM tickets t JOIN orders o ON o.id = t.order_id
+           FROM tickets t JOIN orders o ON o.id = t.order_id AND o.event_id = $1
           WHERE t.event_id = $1 AND t.status = 'used' AND t.used_at IS NOT NULL AND ${sqlPravo}
           GROUP BY 1 ORDER BY 1`, [id])).rows;
 
       // Vstopi po clanu ekipe: samo TRENUTNI clani (lastnik ali club_members), samo uporabnisko ime.
       const osebje = (await c.query(
         `SELECT u.username, COUNT(*)::int AS n
-           FROM tickets t JOIN orders o ON o.id = t.order_id JOIN users u ON u.id = t.used_by_user_id
+           FROM tickets t JOIN orders o ON o.id = t.order_id AND o.event_id = $1 JOIN users u ON u.id = t.used_by_user_id
           WHERE t.event_id = $1 AND t.status = 'used' AND ${sqlPravo}
             AND (EXISTS (SELECT 1 FROM clubs cl WHERE cl.id = $2 AND cl.owner_user_id = t.used_by_user_id)
               OR EXISTS (SELECT 1 FROM club_members cm WHERE cm.club_id = $2 AND cm.user_id = t.used_by_user_id))
@@ -98,15 +173,15 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
            FROM event_interest ei WHERE ei.event_id = $1`, [id])).rows[0];
 
       const vip = await vipOdgovor(c, klub, id);
-      await c.query("COMMIT");
-      uspeh = true;
 
       const zdaj = ura();
       const odgovor = { event_id: id, generated_at: new Date(zdaj).toISOString() };
 
-      const tickets = { sold: vst.sold, checked_in: vst.checked_in, not_arrived: Math.max(0, vst.sold - vst.checked_in), refunded: vst.refunded };
+      // sold = navadne vstopnice pravih naročil paid/partially_refunded (isto kot events[].tickets_sold v GET /business/sales)
+      const tickets = { sold: nar.regular_quantity, checked_in: vst.checked_in, not_arrived: Math.max(0, nar.regular_quantity - vst.checked_in) };
       if (e.capacity !== null && e.capacity !== undefined) tickets.capacity = e.capacity;   // brez omejitve zmogljivosti polja ni
       odgovor.tickets = tickets;
+      odgovor.refunds = { orders: vrac.orders, tickets: vst.refunded, cents: vrac.cents };
       odgovor.revenue = { gross_cents: nar.gross_cents, tickets_gross_cents: nar.tickets_gross_cents, tables_gross_cents: nar.tables_gross_cents,
         refunded_cents: nar.refunded_cents, fee_cents: nar.fee_cents, net_cents: nar.net_cents };
       odgovor.orders = { count: nar.orders, buyers: nar.buyers,
@@ -152,7 +227,7 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
       if (vip) {
         const mize = vip.tables.filter(t => (!t.archived && !t.disabled) || t.booking || t.hold);
         const imaKaj = vip.enabled || mize.some(t => t.booking || t.hold);
-        if (imaKaj) odgovor.vip = { tables_total: mize.length, booked_in_app: mize.filter(t => t.booking).length,
+        if (imaKaj) odgovor.vip = { tables_total: mize.length, booked_in_app: nar.tables_sold,
           reserved: mize.filter(t => t.hold).length, gross_cents: nar.tables_gross_cents };
       }
       if (vst.gl_tickets > 0) odgovor.guest_list = { tickets: vst.gl_tickets, checked_in: vst.gl_checked_in };
@@ -160,15 +235,17 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
       // Promo: samo stevilo naroceil s kodo. discount_cents NI v odgovoru: koda ne spremeni zneska (I61), popusta ni kaj racunati.
       odgovor.promo = { orders: nar.promo_orders };
       return odgovor;
-    } catch (err) {
-      if (!uspeh) await c.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      c.release();
     }
   }
 
   /** Vrne odgovor ali null (dogodek ne obstaja ali ni tega kluba). Napake (tudi 57014) prepusti klicalcu. */
+  // Cakanje na ze tekoci izracun istega kljuca je omejeno (cakanjeMs): visec izracun ne sme drzati cakajocih za vedno.
+  function cakaj(p) {
+    let rok;
+    const omejitev = new Promise((_, reject) => { rok = setTimeout(() => reject(napaka("ANALITIKA_ZASEDENO", "analitika: predolgo cakanje na izracun")), cakanjeMs); });
+    return Promise.race([p, omejitev]).finally(() => clearTimeout(rok));
+  }
+
   async function preberi(klub, id) {
     if (ttlMs <= 0) { stat.izracuni++; return izracunaj(klub, id); }
     const kljuc = `${klub}:${id}`;
@@ -176,8 +253,11 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
     const v = vnosi.get(kljuc);
     if (v && v.doKdaj > zdaj) { stat.zadetki++; return v.odgovor; }
     if (v) vnosi.delete(kljuc);
+    // Po 57014 (statement_timeout) isti kljuc nekaj casa ne sprozi nove poizvedbe: osvezevanje zaslona bi sicer vsakic znova obremenilo bazo.
+    const n = napake.get(kljuc);
+    if (n !== undefined) { if (n > zdaj) throw napaka("57014", "analitika: nedavna prekoracitev statement_timeout"); napake.delete(kljuc); }
     const tece = vLetu.get(kljuc);
-    if (tece) return tece;
+    if (tece) return cakaj(tece);
     const mojRod = rod;
     stat.izracuni++;
     const p = izracunaj(klub, id).then(odg => {
@@ -187,12 +267,19 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
         while (vnosi.size > najvecKljucev) vnosi.delete(vnosi.keys().next().value);
       }
       return odg;
+    }, (err) => {
+      if (err && err.code === "57014") {
+        napake.delete(kljuc);
+        napake.set(kljuc, ura() + napakaMs);
+        while (napake.size > najvecKljucev) napake.delete(napake.keys().next().value);
+      }
+      throw err;
     }).finally(() => { if (vLetu.get(kljuc) === p) vLetu.delete(kljuc); });
     vLetu.set(kljuc, p);
     return p;
   }
 
-  function pocisti() { rod++; vnosi.clear(); }
+  function pocisti() { rod++; vnosi.clear(); napake.clear(); }
   return { preberi, pocisti, stat };
 }
 

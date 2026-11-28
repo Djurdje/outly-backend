@@ -9808,6 +9808,8 @@ app.get("/business/events/:id/vip", requireAuth, requireClub("owner", "manager",
 const analitikaDogodka = require("./analitika_dogodka").ustvari({
   pool, sqlPravo: SQL_PRAVO_NAROCILO, vipOdgovor: vipDogodkaOdgovor,
   ttlMs: stevilkaIzOkolja("ANALITIKA_PREDPOMNILNIK_MS", 60000, 600000),
+  hkrati: Math.max(1, stevilkaIzOkolja("ANALITIKA_HKRATI", 2, 10)),   // najvec toliko hkratnih analiz v procesu (vsaka drzi eno povezavo glavnega poola)
+  mejaMs: Math.max(100, stevilkaIzOkolja("ANALITIKA_MEJA_MS", 4000, 30000)),
 });
 app.get("/business/events/:id/analytics", requireAuth, requireClub("owner", "manager"), async (req, res) => {
   try {
@@ -9819,9 +9821,12 @@ app.get("/business/events/:id/analytics", requireAuth, requireClub("owner", "man
     if (!odgovor) return res.status(404).send("Event not found.");
     return res.json(odgovor);
   } catch (e) {
-    if (e && e.code === "57014") {
-      console.error("[analitika] preseglo statement_timeout");
+    if (e && (e.code === "57014" || e.code === "ANALITIKA_ROK")) {   // statement_timeout na strezniku ali odjemalski rok (povezava ne odgovori)
+      console.error("[analitika] prekoracen rok poizvedbe:", e.code);
       return res.status(503).set("Retry-After", "30").json({ error: "analytics_timeout", message: "The analysis is busy. Try again in a minute." });
+    }
+    if (e && e.code === "ANALITIKA_ZASEDENO") {   // semafor ali predolgo cakanje na isti izracun
+      return res.status(503).set("Retry-After", "5").json({ error: "analytics_busy", message: "The analysis is busy. Try again in a few seconds." });
     }
     return odgovoriNaNapako(res, e, "analitika");
   }
