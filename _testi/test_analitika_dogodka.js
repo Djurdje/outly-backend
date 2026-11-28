@@ -209,6 +209,22 @@ const dan = (ms) => LJ.format(new Date(ms));
   const salesE4 = ((await api("GET", "/business/sales", T.lastnik)).body.events || []).find(x => x.id === E4);
   assert(salesE4 && salesE4.tickets_sold === 1 && salesE4.gross_cents === 1500, "enako kot /business/sales za isti dogodek", salesE4);
 
+  console.log("\n# entries_total: vsi vstopi (ne samo navadne vstopnice)");
+  const E6 = (await pool.query("INSERT INTO events (club_id, title, poster_url, start_at, end_at, status, ticket_price_cents, capacity, min_age) VALUES (1, 'Vstopi', 'https://example.com/p.jpg', $1, $2, 'published', 1500, 100, 0) RETURNING id", [new Date(BAZA - 5 * 3600000), new Date(BAZA + 864e5)])).rows[0].id;
+  const T5 = (await pool.query("INSERT INTO club_tables (club_id, label, x, y, w, h, seats, price_cents) VALUES (1, 'T5', 17, 1, 2, 2, 4, 20000) RETURNING id")).rows[0].id;
+  const V1 = await narocilo({ ev: E6, qty: 2, status: "refunded", refunded: 3000, pi: "pi_v1", user: U["tajni.kupeca"] });   // 2 vrnjena po vstopu
+  const V2 = await narocilo({ ev: E6, qty: 1, cena: 20000, pi: "pi_v2", miza: T5, user: U["tajni.kupecc"] });                // 2 gosta mize
+  const gl6 = (await pool.query("INSERT INTO guest_lists (event_id, host_user_id, spots) VALUES ($1, $2, 1) RETURNING id", [E6, U["tajni.kupeca"]])).rows[0].id;
+  const V3 = await narocilo({ ev: E6, qty: 1, cena: 0, lista: gl6, user: U["tajni.kupeca"] });                                // 1 guest lista
+  await vstopnica(V1, E6, "used", 5, U.doorman); await vstopnica(V1, E6, "used", 6, U.doorman);
+  await vstopnica(V2, E6, "used", 7, U.doorman); await vstopnica(V2, E6, "used", 8, U.doorman);
+  await vstopnica(V3, E6, "used", 9, U.doorman);
+  r = await api("GET", pot(E6), T.lastnik);
+  const vsotaSlotov = r.body.entries_by_slot.slots.reduce((a, x) => a + x.count, 0);
+  assert(r.status === 200 && r.body.entries_total === 5 && r.body.tickets.checked_in === 0 && vsotaSlotov === 5, "5 ljudi noter (2 gosta mize, 2 vrnjena po vstopu, 1 guest lista): entries_total 5 = vsota slotov, tickets.checked_in 0", [r.body.entries_total, r.body.tickets, vsotaSlotov]);
+  assert(enako(r.body.refunds, { orders: 1, tickets: 0, cents: 3000 }), "vracilo po vstopu ne poveca refunds.tickets (uporabljene vstopnice ostanejo used)", r.body.refunds);
+  assert(a.entries_total === 5 && a.entries_total === a.entries_by_slot.slots.reduce((x, y) => x + y.count, 0), "E1: entries_total 5 = vsota slotov (testni vstop ni vstet)", a.entries_total);
+
   console.log("\n# Zasebnost: brez imen in e-naslovov");
   for (const skrivnost of ["buyer_email", "guest_email", "holder_email", "tajni.gost", "tajni.kupec", "tajnikupec", "testni.kupec", "tajno.si", "primer.si", "TAJNO", "TAJNA", "Janez", "@"]) {
     assert(!lastnik.raw.includes(skrivnost), `odgovor ne vsebuje »${skrivnost}«`);
@@ -246,8 +262,8 @@ const dan = (ms) => LJ.format(new Date(ms));
   } finally { await zc.query("ROLLBACK").catch(() => {}); zc.release(); await zaklep.end(); }
   assert(t503.status === 503 && t503.body && t503.body.error === "analytics_timeout" && t503.retry === "30", "503 analytics_timeout z Retry-After: 30", t503);
   assert(t503.ms >= 3000 && t503.ms < 9000, "ob izteku statement_timeout (4 s), ne prej in ne za vedno", t503.ms);
-  const mirujoce = (await pool.query("SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'")).rows[0].n;
-  assert(mirujoce === 0, "v pg_stat_activity ni »idle in transaction« (transakcija po 57014 pocistena)", mirujoce);
+  const mirujoce = (await pool.query("SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND application_name = 'analitika' AND state LIKE 'idle in transaction%'")).rows[0].n;
+  assert(mirujoce === 0, "v pg_stat_activity ni »idle in transaction« (application_name analitika, transakcija po 57014 pocistena)", mirujoce);
   const t1 = Date.now();
   r = await api("GET", pot(E5), T.lastnik);
   assert(r.status === 503 && r.body.error === "analytics_timeout" && Date.now() - t1 < 1500, "isti kljuc po 57014: takoj 503 brez nove poizvedbe (zapomnjen ~30 s), tudi ko zaklepa ni vec", [r.status, Date.now() - t1]);
@@ -287,7 +303,7 @@ const dan = (ms) => LJ.format(new Date(ms));
   ura += 120_000; povezav = 0;
   const vzp = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(() => mod.preberi(1, E1)));
   assert(povezav === 1 && vzp.every(x => x === vzp[0]), "8 hkratnih klicev za isti kljuc = ena analiza (single-flight)", povezav);
-  assert(zapis.some(t => /^BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/.test(t)) && zapis.some(t => t === "COMMIT"),
+  assert(zapis.some(t => /^BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+; SET LOCAL application_name = 'analitika'$/.test(t)) && zapis.some(t => t === "COMMIT"),
     "analiza tece v READ ONLY transakciji z SET LOCAL statement_timeout");
   const mod0 = ustvari({ pool: stevni, sqlPravo: SQL_PRAVO, vipOdgovor: async () => null, ttlMs: 0, ura: () => ura });
   povezav = 0; await mod0.preberi(1, E1); await mod0.preberi(1, E1);
@@ -322,13 +338,14 @@ const dan = (ms) => LJ.format(new Date(ms));
   const visec = () => { const c = new EventEmitter(); c.query = (t) => { fQ.push(String(t)); return new Promise(() => {}); }; c.release = (x) => fRel.push(x); return c; };
   const fPool = { connect: async () => { fPovezav++; return visec(); } };
   const modV = ustvari({ pool: fPool, sqlPravo: SQL_PRAVO, vipOdgovor: async () => null, ttlMs: 60000, odjemalecMs: 150, cakanjeMs: 1000 });
+  const zRokom = (p, ime) => { let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(Object.assign(new Error(ime + ": test obvisel (3 s), regresija: klic ne vrne"), { code: "TEST_OBVISEL" })), 3000); })]).finally(() => clearTimeout(t)); };
   let t0 = Date.now(), nap = null;
-  try { await modV.preberi(1, E1); } catch (e) { nap = e; }
+  try { await zRokom(modV.preberi(1, E1), "S1 prvi klic"); } catch (e) { nap = e; }
   assert(nap && nap.code === "ANALITIKA_ROK" && Date.now() - t0 < 1500, "visec BEGIN: ANALITIKA_ROK v odjemalskem roku", [nap && nap.code, Date.now() - t0]);
   assert(fRel.length === 1 && fRel[0] === true, "povezava zavrzena: release(true)", fRel);
   assert(fQ.every(t => !/ROLLBACK/.test(t)), "brez ROLLBACK na mrtvi povezavi", fQ);
-  assert(/^BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/.test(fQ[0]), "BEGIN REPEATABLE READ READ ONLY + oba SET LOCAL v istem krogu", fQ[0]);
-  nap = null; try { await modV.preberi(1, E1); } catch (e) { nap = e; }
+  assert(/^BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+; SET LOCAL application_name = 'analitika'$/.test(fQ[0]), "BEGIN REPEATABLE READ READ ONLY + oba SET LOCAL v istem krogu", fQ[0]);
+  nap = null; try { await zRokom(modV.preberi(1, E1), "S1 drugi klic"); } catch (e) { nap = e; }
   assert(fPovezav === 2 && nap && nap.code === "ANALITIKA_ROK", "naslednji klic istega kljuca zacne nov izracun (ROK se ne zapomni)", fPovezav);
   const modC = ustvari({ pool: fPool, sqlPravo: SQL_PRAVO, vipOdgovor: async () => null, ttlMs: 60000, odjemalecMs: 600, cakanjeMs: 60 });
   fPovezav = 0; t0 = Date.now();
@@ -343,8 +360,8 @@ const dan = (ms) => LJ.format(new Date(ms));
   const sPool = { connect: async () => { aktivne++; najvec = Math.max(najvec, aktivne); return pocasen(); } };
   const modS = ustvari({ pool: sPool, sqlPravo: SQL_PRAVO, vipOdgovor: async () => null, ttlMs: 60000, hkrati: 2, semaforMs: 80 });
   const sk = [modS.preberi(1, 11), modS.preberi(1, 12), modS.preberi(1, 13)].map(p => p.then(() => "ok", e => e.code));
-  await new Promise(r => setTimeout(r, 300));
-  assert(najvec === 2 && (await Promise.race([sk[2], "caka"])) === "ANALITIKA_ZASEDENO", "tretja hkratna analiza po cakanju semaforja: ANALITIKA_ZASEDENO (503 analytics_busy), povezav najvec 2", [najvec]);
+  const tretja = await zRokom(sk[2], "S2 tretja analiza").catch(e => e.code);
+  assert(najvec === 2 && tretja === "ANALITIKA_ZASEDENO", "tretja hkratna analiza po cakanju semaforja: ANALITIKA_ZASEDENO (503 analytics_busy), povezav najvec 2", [najvec]);
   odpri();
   const sk2 = await Promise.all(sk);
   assert(sk2[0] === "ok" && sk2[1] === "ok" && aktivne === 0, "prvi dve se dokoncata in vrneta povezavi", [sk2, aktivne]);

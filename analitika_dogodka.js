@@ -83,7 +83,7 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
       };
       try {
         // En krog do baze; REPEATABLE READ: vsi stavki vidijo isto sliko (stevila se ujemajo med seboj).
-        await q(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = ${mejaMs}; SET LOCAL idle_in_transaction_session_timeout = ${MIRUJOCA_MS}`);
+        await q(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = ${mejaMs}; SET LOCAL idle_in_transaction_session_timeout = ${MIRUJOCA_MS}; SET LOCAL application_name = 'analitika'`);
         const rez = await izracunajVTransakciji({ query: q }, klub, id);
         await q("COMMIT");
         return rez;
@@ -175,7 +175,8 @@ function ustvari({ pool, sqlPravo, vipOdgovor, ttlMs = 60000, ura = Date.now, na
       const vip = await vipOdgovor(c, klub, id);
 
       const zdaj = ura();
-      const odgovor = { event_id: id, generated_at: new Date(zdaj).toISOString() };
+      // entries_total = vsi vstopi pravih naročil (navadne, mize, guest lista, v celoti vrnjena po vstopu); vsota VSEH slotov (tudi pred rezom na 400)
+      const odgovor = { event_id: id, generated_at: new Date(zdaj).toISOString(), entries_total: slotiR.reduce((a, x) => a + x.n, 0) };
 
       // sold = navadne vstopnice pravih naročil paid/partially_refunded (isto kot events[].tickets_sold v GET /business/sales)
       const tickets = { sold: nar.regular_quantity, checked_in: vst.checked_in, not_arrived: Math.max(0, nar.regular_quantity - vst.checked_in) };

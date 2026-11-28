@@ -9809,7 +9809,7 @@ const analitikaDogodka = require("./analitika_dogodka").ustvari({
   pool, sqlPravo: SQL_PRAVO_NAROCILO, vipOdgovor: vipDogodkaOdgovor,
   ttlMs: stevilkaIzOkolja("ANALITIKA_PREDPOMNILNIK_MS", 60000, 600000),
   hkrati: Math.max(1, stevilkaIzOkolja("ANALITIKA_HKRATI", 2, 10)),   // najvec toliko hkratnih analiz v procesu (vsaka drzi eno povezavo glavnega poola)
-  mejaMs: Math.max(100, stevilkaIzOkolja("ANALITIKA_MEJA_MS", 4000, 30000)),
+  mejaMs: stevilkaIzOkolja("ANALITIKA_MEJA_MS", 4000, 30000) || 4000,   // 0 ali neveljavno = privzeto 4000
 });
 app.get("/business/events/:id/analytics", requireAuth, requireClub("owner", "manager"), async (req, res) => {
   try {
