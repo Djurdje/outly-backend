@@ -9840,6 +9840,36 @@ app.get("/business/events/:id/vip", requireAuth, requireClub("owner", "manager",
   } catch (e) { console.error(e); return res.status(500).send("Server error."); }
 });
 
+// GET /business/events/:id/analytics — analiza enega dogodka (owner, manager; issue #444 D1-D2). SAMO agregati, brez imen in e-naslovov
+// kupcev; samo pravi promet (SQL_PRAVO_NAROCILO, guest lista ni prodaja I24). Glavni pool (NE skenPool), statement_timeout in predpomnilnik
+// v procesu (ANALITIKA_PREDPOMNILNIK_MS, privzeto 60 s, po klubu in dogodku): vrata ne smejo cutiti osvezevanja zaslona. Glej analitika_dogodka.js.
+const analitikaDogodka = require("./analitika_dogodka").ustvari({
+  pool, sqlPravo: SQL_PRAVO_NAROCILO, vipOdgovor: vipDogodkaOdgovor,
+  ttlMs: stevilkaIzOkolja("ANALITIKA_PREDPOMNILNIK_MS", 60000, 600000),
+  hkrati: Math.max(1, stevilkaIzOkolja("ANALITIKA_HKRATI", 2, 10)),   // najvec toliko hkratnih analiz v procesu (vsaka drzi eno povezavo glavnega poola)
+  mejaMs: stevilkaIzOkolja("ANALITIKA_MEJA_MS", 4000, 30000) || 4000,   // 0 ali neveljavno = privzeto 4000
+});
+app.get("/business/events/:id/analytics", requireAuth, requireClub("owner", "manager"), async (req, res) => {
+  try {
+    const id = celoId4(req.params.id);
+    if (!id) return res.status(400).send("Invalid event id.");
+    const klub = await mojKlubId(req);
+    if (!klub) return res.status(404).send("Club not found.");   // admin brez kluba
+    const odgovor = await analitikaDogodka.preberi(klub, id);
+    if (!odgovor) return res.status(404).send("Event not found.");
+    return res.json(odgovor);
+  } catch (e) {
+    if (e && (e.code === "57014" || e.code === "ANALITIKA_ROK")) {   // statement_timeout na strezniku ali odjemalski rok (povezava ne odgovori)
+      console.error("[analitika] prekoracen rok poizvedbe:", e.code);
+      return res.status(503).set("Retry-After", "30").json({ error: "analytics_timeout", message: "The analysis is busy. Try again in a minute." });
+    }
+    if (e && e.code === "ANALITIKA_ZASEDENO") {   // semafor ali predolgo cakanje na isti izracun
+      return res.status(503).set("Retry-After", "5").json({ error: "analytics_busy", message: "The analysis is busy. Try again in a few seconds." });
+    }
+    return odgovoriNaNapako(res, e, "analitika");
+  }
+});
+
 // PUT /business/events/:id/vip — vklop VIP miz na dogodku in izjeme po mizah (owner, manager).
 // Telo: { enabled, payment?: "app" | "door", tables?: [{ table_id, price_cents | null, disabled }] }. Navedene mize prepisejo
 // izjeme (price_cents null = privzeta cena kluba); mize, ki jih ni na seznamu, ostanejo, kot so bile.

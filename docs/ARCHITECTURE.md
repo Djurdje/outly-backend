@@ -53,6 +53,27 @@ zadnjih 7 dni) ter doda sledilce in aktivnost ekipe (skeni po clanu, iz `tickets
 dobi neobvezen `?range=week|month|year` -> `series` (dnevni/mesecni kosi grafa prodaje) in
 `events[].interested_count` (iz `event_interest`, migracija 020); brez `range` je odgovor nespremenjen.
 
+## Analiza dogodka: `GET /business/events/:id/analytics` (#444, 28. 11. 2026)
+Vloge: `owner`, `manager` (`requireClub`); vratar, natakar in uporabnik brez kluba 403, tuj ali neobstojec dogodek 404, neveljaven `:id` 400.
+Modul `analitika_dogodka.js`. **Samo agregati:** brez e-naslovov in imen kupcev/imetnikov/gostov/rezervacij; edina imena so uporabniska imena
+TRENUTNIH clanov ekipe v `entries_by_staff` (isto kot `GET /business/team/:userId/scans`). Samo pravi promet (`SQL_PRAVO_NAROCILO`,
+status paid/partially_refunded); guest lista ni prodaja (I24, je samo v `guest_list`); miza (`table_id`) je v `revenue.tables_gross_cents`/`vip`, ne v `tickets.sold`.
+**Vrata ne smejo cutiti analize:** glavni `pool` (nikoli `skenPool`); ena analiza = ena povezava, 12 poizvedb zaporedno v
+`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` s `SET LOCAL statement_timeout` (`ANALITIKA_MEJA_MS`, 4 s; 0 ali neveljavno = 4 s) in `application_name = 'analitika'` in `idle_in_transaction_session_timeout` (5 s) v istem krogu;
+vsaka poizvedba ima se odjemalski rok (meja + 1 s): povezava, ki ne odgovori, se zavrze (`release(true)`, brez ROLLBACK), pot vrne 503 `analytics_timeout`.
+**Semafor** `ANALITIKA_HKRATI` (privzeto 2) hkratnih analiz v procesu; cakanje 2 s, nato 503 `analytics_busy` (`Retry-After: 5`); enako, ce cakajoci na isti izracun (single-flight)
+cakajo predolgo. 57014 -> 503 `analytics_timeout` (`Retry-After: 30`) in kljuc si 30 s zapomni napako (osvezevanje zaslona ne sproza nove poizvedbe).
+Predpomnilnik v procesu `ANALITIKA_PREDPOMNILNIK_MS` (privzeto 60 s, najvec 200 vnosov) po kljucu `klub:dogodek`; 404 in druge napake se ne hranijo.
+Test: `_testi/test_analitika_dogodka.js` (vbrizgana ura, stevec povezav, lazen odjemalec, ki ne odgovori, ACCESS EXCLUSIVE na `orders`; brez cakanja na iztek predpomnilnika).
+Oblika (D2 iz #444, spremenjena 28. 11.): `tickets` = `{ sold, checked_in, not_arrived }` (+ `capacity`, ce ga dogodek ima): `sold` je **isto kot `events[].tickets_sold` v `GET /business/sales`**
+(navadne vstopnice pravih naročil paid/partially_refunded, brez miz in guest liste); `checked_in` = `used` med njimi; `not_arrived` = sold - checked_in (>= 0). **`tickets.refunded` ni.**
+`refunds` = `{ orders, tickets, cents }` za VSA prava vracila, delna in polna (DECISIONS 2026-10-20 #310): `orders` = prava naročila (vstopnice in mize, brez guest liste) z `refunded_cents > 0`,
+`cents` = njihov `SUM(refunded_cents)`, `tickets` = razveljavljene NEUPORABLJENE navadne vstopnice (status `refunded`: polno vracilo ali odpoved; vracilo po vstopu jih ne poveca, brezplacna odpoved ima `orders 0, cents 0, tickets N`).
+`entries_total` (na vrhu odgovora) = stevilo VSEH vstopov pravih naročil dogodka (= vsota `entries_by_slot`): navadne vstopnice, goste miz, guest listo in vstope pred v celoti vrnjenim vracilom; brez testnih. Zaslon naj kaze to, kadar je `tickets.checked_in` manjsi. `revenue` je enak kot `/business/sales` (v celoti vrnjeno naročilo ni v bruto; `refunded_cents` samo pri veljavnih).
+`vip.booked_in_app` = prava placana naročila miz (kot `tables_sold` v `/business/sales`; pending in `cs_test_` ne). Polja samo, ce so: `tickets.capacity`, `vip` (VIP vklopljen ali rezervacije), `guest_list`.
+`promo` ima samo `orders` (`discount_cents` ni: promo koda ne spremeni zneska, I61). `entries_by_slot` steje VSE vstope pravih naročil dogodka (tudi mize, guest lista, v celoti vrnjena naročila z vstopom),
+zato vsota lahko presega `tickets.checked_in`. Dnevi v `Europe/Ljubljana`, sloti UTC ISO; `sales_by_day` od prve prodaje do konca dogodka (ali danes), najvec 60 dni; sloti najvec 400.
+
 ## VIP mize s tlorisom (migracija 025, 1. 10. 2026)
 
 Klub enkrat nastavi **tloris** (`clubs.floor_plan` JSONB: mreža `width` x `height` celic 8–40, elementi `bar | stage | dj |
