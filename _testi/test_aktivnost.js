@@ -168,6 +168,30 @@ async function api(method, path, token, body) {
   r = await api("GET", `/business/team/${id.manager}/scans`, T.lastnik);
   assert(r.status === 200 && Array.isArray(r.body.events) && r.body.events.length === 1, "manager: 1 dogodek s skeni", r.body);
   assert(r.body.events[0].id === dogodek && r.body.events[0].scans === 2, "dogodek Zabava, 2 skena", r.body.events[0]);
+  // Cas dela: first_scan_at / last_scan_at = MIN/MAX used_at skenov te osebe na dogodku (Martin 2. 12. 2026).
+  const prvi = r.body.events[0];
+  const t1 = (await pool.query("SELECT used_at FROM tickets WHERE id=$1", [vstopnice[1].id])).rows[0].used_at;
+  const t2 = (await pool.query("SELECT used_at FROM tickets WHERE id=$1", [vstopnice[2].id])).rows[0].used_at;
+  assert(prvi.first_scan_at && prvi.last_scan_at, "dogodek ima first_scan_at in last_scan_at", prvi);
+  assert(new Date(prvi.first_scan_at).getTime() === t1.getTime() && new Date(prvi.last_scan_at).getTime() === t2.getTime() && t1 < t2,
+    "first = prvi sken managerja, last = zadnji (razlicna casa)", { prvi, t1, t2 });
+  // Skeni drugih oseb ne vplivajo: lastnikov sken (vstopnica 0) je pred managerjevima, a ga manager-jev first_scan_at ne sme zajeti.
+  const t0 = (await pool.query("SELECT used_at FROM tickets WHERE id=$1", [vstopnice[0].id])).rows[0].used_at;
+  assert(t0 < t1 && new Date(prvi.first_scan_at).getTime() !== t0.getTime(), "sken druge osebe ne vpliva na cas", { t0, t1 });
+  // Drug dogodek z enim skenom: first == last. Dogodek v drugem klubu s skenom iste osebe ne sme biti viden.
+  const d2 = (await pool.query("INSERT INTO events (club_id, title, start_at, min_age) VALUES (1, 'Druga', NOW() - INTERVAL '3 days', 0) RETURNING id")).rows[0].id;
+  const o2 = (await pool.query("INSERT INTO orders (public_ref, user_id, event_id, club_id, quantity, unit_price_cents, total_cents, buyer_email, status, paid_at) VALUES ('REF-D2', $1, $2, 1, 1, 0, 0, 'ana@outly.si', 'paid', NOW()) RETURNING id", [id.ana, d2])).rows[0].id;
+  await pool.query("INSERT INTO tickets (order_id, event_id, status, used_at, used_by_user_id) VALUES ($1, $2, 'used', NOW() - INTERVAL '3 days', $3)", [o2, d2, id.manager]);
+  const dTuj = (await pool.query("INSERT INTO events (club_id, title, start_at, min_age) VALUES (2, 'Tuj', NOW() - INTERVAL '2 days', 0) RETURNING id")).rows[0].id;
+  const oTuj = (await pool.query("INSERT INTO orders (public_ref, user_id, event_id, club_id, quantity, unit_price_cents, total_cents, buyer_email, status, paid_at) VALUES ('REF-TUJ', $1, $2, 2, 1, 0, 0, 'ana@outly.si', 'paid', NOW()) RETURNING id", [id.ana, dTuj])).rows[0].id;
+  await pool.query("INSERT INTO tickets (order_id, event_id, status, used_at, used_by_user_id) VALUES ($1, $2, 'used', NOW() - INTERVAL '2 days', $3)", [oTuj, dTuj, id.manager]);
+  r = await api("GET", `/business/team/${id.manager}/scans`, T.lastnik);
+  const e2 = r.body.events.find(e => e.id === d2);
+  assert(r.body.events.length === 2 && !r.body.events.some(e => e.id === dTuj), "dva dogodka tega kluba; dogodek drugega kluba ni vkljucen", r.body.events.map(e => e.id));
+  assert(e2 && e2.scans === 1 && e2.first_scan_at === e2.last_scan_at && e2.first_scan_at, "en sken: first_scan_at == last_scan_at", e2);
+  await pool.query("DELETE FROM tickets WHERE event_id = ANY($1)", [[d2, dTuj]]);   // pomozni zapisi ne smejo vplivati na naslednje preglede (prodaja)
+  await pool.query("DELETE FROM orders WHERE event_id = ANY($1)", [[d2, dTuj]]);
+  await pool.query("DELETE FROM events WHERE id = ANY($1)", [[d2, dTuj]]);
   r = await api("GET", `/business/team/${id.doorman}/scans`, T.lastnik);
   assert(r.status === 200 && r.body.events.length === 0, "doorman: brez dogodkov (0 skenov se ne kaze)", r.body);
   r = await api("GET", `/business/team/${id.tujec}/scans`, T.lastnik);
