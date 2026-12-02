@@ -49,7 +49,7 @@ dogodka (`club_id` se prepise iz dogodka) v `view_counts` — en agregiran steve
 dan). **Tabela ne vsebuje IP-ja, uporabnika ali casa posameznega klika — samo stevilko.** Neveljaven id ali
 skrit klub -> 204 tiho, brez zapisa. `GET /business/activity` (owner/manager) sesteje te stevce (skupaj in
 zadnjih 7 dni) ter doda sledilce in aktivnost ekipe (skeni po clanu, iz `tickets.used_by_user_id`).
-`GET /business/team/:userId/scans` vrne dogodke, na katerih je ta clan skeniral. `GET /business/sales`
+`GET /business/team/:userId/scans` vrne dogodke, na katerih je ta clan skeniral. Vsak dogodek ima `first_scan_at` in `last_scan_at` (MIN/MAX `tickets.used_at` skenov te osebe na dogodku = cas dela; en sken -> enaka). `GET /business/sales`
 dobi neobvezen `?range=week|month|year` -> `series` (dnevni/mesecni kosi grafa prodaje) in
 `events[].interested_count` (iz `event_interest`, migracija 020); brez `range` je odgovor nespremenjen.
 

@@ -11509,7 +11509,7 @@ app.get("/business/activity", requireAuth, requireClub("owner", "manager"), asyn
 });
 
 // GET /business/team/:userId/scans — po dogodkih, koliko je ta clan ekipe skeniral (samo
-// dogodki z vsaj enim skenom). 404, ce oseba ni v ekipi tega kluba (ne razkrivamo obstoja).
+// dogodki z vsaj enim skenom) + first_scan_at/last_scan_at (MIN/MAX used_at = cas dela na dogodku). 404, ce oseba ni v ekipi tega kluba (ne razkrivamo obstoja).
 app.get("/business/team/:userId/scans", requireAuth, requireClub("owner", "manager"), async (req, res) => {
   try {
     const klub = await mojKlubId(req);
@@ -11524,7 +11524,8 @@ app.get("/business/team/:userId/scans", requireAuth, requireClub("owner", "manag
     );
     if (clan.rows.length === 0) return res.status(404).send("Member not found.");
     const r = await pool.query(
-      `SELECT e.id, e.title, e.start_at, e.poster_url, e.poster_card_url, COUNT(*)::int AS scans
+      `SELECT e.id, e.title, e.start_at, e.poster_url, e.poster_card_url, COUNT(*)::int AS scans,
+            MIN(t.used_at) AS first_scan_at, MAX(t.used_at) AS last_scan_at
          FROM tickets t JOIN events e ON e.id = t.event_id
         WHERE e.club_id = $1 AND t.used_by_user_id = $2 AND t.status = 'used'
         GROUP BY e.id HAVING COUNT(*) > 0 ORDER BY e.start_at DESC`,
