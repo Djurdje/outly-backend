@@ -996,8 +996,8 @@ function zeljeniKlub(req) {
 // Brez argumentov spusti vsako vlogo v klubu; z argumenti samo naštete.
 // Admin brez lastnega kluba dobi { clubId: null, role: 'admin' } — poti, ki
 // rabijo klub, mu vrnejo 404 kot do zdaj; poti za urejanje dogodkov ga spustijo.
-// Vratar (doorman) sme SAMO skenirati in gledati vstopnice dogodka. Natakar (bartender, 038) sme SAMO strezbo VIP miz
-// (GET/PUT .../table-service) in nikoli poti s podatki kupcev (vstopnice, skener, VIP rezervacije; I27).
+// Vratar (doorman) sme SAMO skenirati in gledati vstopnice dogodka. Natakar (bartender, 038; od 4. 12. 2026 ukinjen, obstojeci clani
+// ostanejo) nima nobene poti z vsebino (table-service je prazen), nikoli poti s podatki kupcev (vstopnice, skener, VIP rezervacije; I27).
 const INT4_MAX = 2147483647;
 const { jeVOknuSkena, jeDogodekMinil, SKEN_OKNO_PRED_MS } = require("./sken_okno");   // casovno okno skena (I25), varovalo odpovedi (I42)
 const { jeZacasnaNapaka, odgovoriNaNapako } = require("./napaka_povezave");   // 503 samo za zacasne napake baze (povezava, 55P03), ostalo 500
@@ -1047,8 +1047,6 @@ function requireClubSken(...vloge) { return requireClubNa(skenPool, vloge); }
 // je push izklopljen (no-op). Protokol, JWT in omejitve so v push_apns.js; pogodba z iOS (polja, `outly.type`): DECISIONS 10. 10. 2026.
 const { ustvariApns, sestaviObvestilo, ZETON_VZOREC } = require("./push_apns");
 const apns = ustvariApns();
-// Strezba starejsa od tega (sken brez povezave, poslan pozno) ne sprozi pusha: »miza je pripravljena« po pol ure ni vec novica (seznam strezbe ostane).
-const PUSH_STREZBA_SVEZE_MIN = 30;
 const NAPRAV_NA_UPORABNIKA = 10;   // najvec zetonov naprav na uporabnika (POST /me/devices pobrise najstarejse)
 
 const PUSH = {
@@ -1058,9 +1056,6 @@ const PUSH = {
     kljuc: "%@ posted a new event: %@", argumenti: [klub, naslov] }),
   vabiloGuestLista: (vstopnicaId, gostitelj) => sestaviObvestilo({ tip: "guest_list_invite", id: vstopnicaId, naslov: "Guest list",
     kljuc: "%@ added you to their guest list", argumenti: [gostitelj || "Someone"] }),
-  // Brez kupca/gosta (I27): samo oznaka mize. Ne dostavljeno v pol ure ni vec aktualno: apns-expiration 1 h.
-  strezba: (strezbaId, oznakaMize) => sestaviObvestilo({ tip: "table_service", id: strezbaId, naslov: "VIP table",
-    kljuc: "VIP table %@ is ready to be served", argumenti: [oznakaMize], velja: 3600 }),
 };
 
 async function zetoniUporabnikov(ids) {
@@ -1114,28 +1109,6 @@ async function pushObjavaDogodka(eventId, uporabnikiIds) {
     await posljiNaZetone(await zetoniUporabnikov(uporabnikiIds), PUSH.dogodekKluba(eventId, e.rows[0].name, e.rows[0].title), "club_event");
   } catch (e) { console.error("[push] club_event ni uspel:", e && e.message); }
 }
-// Strezba VIP mize: lastnik + manager + bartender kluba (vloge iz baze ob posiljanju, I5), NE vratar; vsebina brez kupca (I27).
-async function pushStrezba(klubId, strezbaIds) {
-  if (!apns.vklopljen || !strezbaIds.length) return;
-  try {
-    // Samo strezba, ki bi bila vidna v zvoncu (isti casovni pogoj kot stevec in seznam: STREZBA_ZVONEC_CAS) in je sveza.
-    const s = await pool.query(
-      `SELECT ts.id, ts.table_label ${STREZBA_ZVONEC_IZ}
-        WHERE ts.id = ANY($1::int[]) AND ts.club_id = $2 AND ts.delivered_at IS NULL AND ${STREZBA_ZVONEC_CAS}
-          AND ts.scanned_at > NOW() - make_interval(mins => $3::int) ORDER BY ts.id`,
-      [strezbaIds, klubId, PUSH_STREZBA_SVEZE_MIN]);
-    if (!s.rows.length) { console.log("[push] table_service: preskoceno (strezba ni vidna v zvoncu ali je zastarela)"); return; }
-    const p = await pool.query(
-      `SELECT owner_user_id AS user_id FROM clubs WHERE id = $1 AND owner_user_id IS NOT NULL
-       UNION SELECT user_id FROM club_members WHERE club_id = $1 AND role IN ('manager', 'bartender')`, [klubId]);
-    let zetoni = await zetoniUporabnikov(p.rows.map((x) => x.user_id));
-    for (const x of s.rows) {
-      const neveljavni = new Set(await posljiNaZetone(zetoni, PUSH.strezba(x.id, x.table_label), "table_service"));
-      if (neveljavni.size) zetoni = zetoni.filter((z) => !neveljavni.has(z));   // naslednja strezba teh zetonov ne dobi
-    }
-  } catch (e) { console.error("[push] table_service ni uspel:", e && e.message); }
-}
-
 // POST /me/devices { token, platform } — registracija zetona naprave (aplikacija po dovoljenju za obvestila). Idempotentno; isti zeton na drugem racunu
 // (odjava in prijava na isti napravi) se prepise na trenutnega, invalid_at -> NULL, last_seen_at = zdaj. Neveljaven zeton 400.
 // Omejevalnik je na IP: aplikacija naj klice ob spremembi zetona ali najvec enkrat na dan, ne ob vsakem zagonu (omrezja z NAT delijo IP).
@@ -1341,17 +1314,7 @@ app.use("/admin", express.static(path.join(__dirname, "admin"), { index: "index.
 // Velja samo za posiljanje GOSTU; potrditev starosti posiljatelja (age_confirmed) pri prenosu na racun NI vezana na stikalo.
 function mozenPrenosGostu(vloga) { return process.env.PRENOS_BREZ_RACUNA === "vsi" || vloga === "admin"; }
 
-// Strezba VIP miz za natakarja (migracija 038, I27): nedostavljene strezbe v klubih, kjer je uporabnik lastnik, manager ali bartender,
-// za dogodke, ki TECEJO (od 2 h pred zacetkom do konca; konec = end_at, sicer start + 8 h kot KONEC_DOGODKA), brez odpovedanih.
-// Skupno stevcu v GET /me (pending_table_service) in seznamu GET /me/table-service ($1 = id uporabnika), da se ne razideta. Vratar strezbe ne vidi.
-const STREZBA_ZVONEC_IZ = `FROM table_service ts
-       JOIN events e ON e.id = ts.event_id
-       JOIN clubs c ON c.id = ts.club_id`;
-// Casovni pogoj »strezba je v zvoncu« je skupen zvoncu (stevec, seznam) in pushu (pushStrezba): push se ne poslje za strezbo, ki je v zvoncu ne bi bilo.
-const STREZBA_ZVONEC_CAS = `e.status <> 'cancelled'
-        AND NOW() >= e.start_at - INTERVAL '2 hours' AND NOW() < COALESCE(e.end_at, e.start_at + INTERVAL '8 hours')`;
-const STREZBA_ZVONEC_KJE = `WHERE ts.delivered_at IS NULL AND ${STREZBA_ZVONEC_CAS}
-        AND (c.owner_user_id = $1 OR EXISTS (SELECT 1 FROM club_members m WHERE m.club_id = ts.club_id AND m.user_id = $1 AND m.role IN ('manager', 'bartender')))`;
+// Table service je odstranjen (Martin 4. 12. 2026, DECISIONS): pending_table_service je vedno 0, poti ostanejo prazne za star iOS.
 
 app.get("/me", requireAuth, async (req, res) => {
   try {
@@ -1383,8 +1346,6 @@ app.get("/me", requireAuth, async (req, res) => {
          AND e.status='published' AND NOT c.hidden`,
       [req.user.userId]
     );
-    // Nedostavljene strezbe VIP miz (migracija 038): znacka natakarja/managerja/lastnika; za ostale 0.
-    const ps = await pool.query(`SELECT COUNT(*)::int AS n ${STREZBA_ZVONEC_IZ} ${STREZBA_ZVONEC_KJE}`, [req.user.userId]);
     // Vsa clanstva (migracija 018): club_id/club_role ostaneta prvo clanstvo za stare odjemalce.
     const klubi = await klubiUporabnika(req.user.userId);
     return res.status(200).json({
@@ -1397,7 +1358,7 @@ app.get("/me", requireAuth, async (req, res) => {
       pending_received_tickets: pv.rows[0] ? pv.rows[0].n : 0,
       pending_guest_list_invites: pv.rows[0] ? pv.rows[0].vabil : 0,
       pending_club_events: pk.rows[0] ? pk.rows[0].n : 0,
-      pending_table_service: ps.rows[0] ? ps.rows[0].n : 0,
+      pending_table_service: 0,   // Table service odstranjen (4. 12. 2026); polje za star iOS
       can_transfer_to_guest: mozenPrenosGostu(result.rows[0].role),
     });
   } catch (err) {
@@ -9049,17 +9010,6 @@ admin.delete("/guest-lists/:id", async (req, res) => {
   } finally { c.release(); }
 });
 
-// Strezba VIP mize (migracija 038, I27): del istega stavka kot UPDATE vstopnice (CTE `u` = pravkar unovcena vstopnica). Prvi uspesen sken
-// katerekoli vstopnice VIP narocila (orders.table_id) vstavi strezbo, naslednji jo zaradi UNIQUE (order_id) preskocijo (ON CONFLICT DO NOTHING).
-// En stavek = sken in strezba nastaneta skupaj ali nic (sken, ki uspe, ne more izgubiti strezbe); brez dodatnega kroga do baze na vroci poti.
-// Podatki mize in paketa so posnetek iz narocila; kupca tabela ne hrani. Navadno narocilo (table_id IS NULL) in rezervacija po telefonu (ni skena) strezbe ne ustvarita.
-const STREZBA_CTE = `s AS (
-  INSERT INTO table_service (event_id, order_id, club_id, table_label, table_seats, package_name, package_description, scanned_at)
-  SELECT o.event_id, o.id, e.club_id, o.table_label, o.table_seats, o.package_name, o.package_description, u.used_at
-    FROM u JOIN orders o ON o.id = u.order_id JOIN events e ON e.id = o.event_id
-   WHERE o.table_id IS NOT NULL
-  ON CONFLICT (order_id) DO NOTHING RETURNING id)`;
-
 // POST /business/tickets/scan — skener na vratih. Telo: { qr } (ali { serial } za ročni vnos), neobvezno client_scan_id.
 // Preveri podpis, lastništvo, stanje; vstopnico označi kot uporabljeno. Ponovni sken -> 409.
 // Idempotentnost (#308, po vzoru scan-batch): odjemalec za en poskus vpisa ustvari client_scan_id (UUID) in ga ob ponovitvi
@@ -9134,9 +9084,8 @@ app.post("/business/tickets/scan", requireAuthSken, requireClubSken("owner", "ma
     const u = await skenPool.query(
       `WITH u AS (
          UPDATE tickets SET status='used', used_at=NOW(), used_by_user_id=$2, scan_device=$3
-          WHERE id=$1 AND status='valid' AND serial=$4 RETURNING id, serial, status, used_at, order_id),
-       ${STREZBA_CTE}
-       SELECT u.id, u.serial, u.status, u.used_at, EXISTS (SELECT 1 FROM s) AS table_service_created, (SELECT id FROM s) AS table_service_id FROM u`,
+          WHERE id=$1 AND status='valid' AND serial=$4 RETURNING id, serial, status, used_at)
+       SELECT u.id, u.serial, u.status, u.used_at FROM u`,
       [t.id, req.user.userId, zaznamek ?? String(req.headers["user-agent"] || "").slice(0, 100), serial]
     );
     if (u.rows.length === 0) {
@@ -9149,10 +9098,9 @@ app.post("/business/tickets/scan", requireAuthSken, requireClubSken("owner", "ma
       }
       return json(409, { result: "already_used", message: "Ticket was already scanned.", ...(s && s.status === "used" ? { used_at: s.used_at } : {}) });
     }
-    const { table_service_created, table_service_id, ...tu } = u.rows[0];
-    json(200, { result: "ok", message: "Welcome in.", used_at: tu.used_at, ticket: { ...t, ...tu }, table_service_created });
-    // Push natakarju (040, I29): SAMO po odgovoru, brez await, mimo skenPool (poizvedbe prejemnikov gredo na glavni pool). Sken ne caka na push in ne pade zaradi njega.
-    if (table_service_id) void pushStrezba(klub, [table_service_id]);
+    const tu = u.rows[0];
+    // table_service_created: vedno false (Table service odstranjen 4. 12. 2026, DECISIONS); polje ostane za star iOS.
+    json(200, { result: "ok", message: "Welcome in.", used_at: tu.used_at, ticket: { ...t, ...tu }, table_service_created: false });
     return;
   } catch (e) { return odgovoriNaNapako(res, e, "POST /business/tickets/scan"); }
 });
@@ -9349,7 +9297,6 @@ app.post("/business/tickets/scan-batch", requireAuthSken, requireClubSken("owner
     });
 
     const iso = (d) => (d ? new Date(d).toISOString() : null);
-    const strezbeZaPush = [];   // nove strezbe tega paketa; push (040) gre sele po odgovoru
     // Cas skena za presojo okna (I25): ura na telefonu (scanned_at), ker skeni brez povezave pridejo s zamudo (tudi ure po koncu okna);
     // enaka razumnost kot za used_at v UPDATE spodaj (ne v prihodnosti, ne pred nastankom vstopnice, ne prej kot 12 h pred zacetkom) -> sicer zdaj.
     const casSkena = (kdaj, t) => {
@@ -9391,14 +9338,12 @@ app.post("/business/tickets/scan-batch", requireAuthSken, requireClubSken("owner
                                       AND $5::timestamptz >= GREATEST(created_at, $6::timestamptz)
                                      THEN $5::timestamptz ELSE NOW() END,
                       used_by_user_id = $2, scan_device = $3
-               WHERE id = $1 AND status = 'valid' AND serial = $4::uuid RETURNING used_at, order_id),
-             ${STREZBA_CTE}
-             SELECT u.used_at, EXISTS (SELECT 1 FROM s) AS table_service_created, (SELECT id FROM s) AS table_service_id FROM u`,
+               WHERE id = $1 AND status = 'valid' AND serial = $4::uuid RETURNING used_at)
+             SELECT u.used_at FROM u`,
             [t.id, req.user.userId, d.zaznamek, d.serial, d.kdaj, new Date(new Date(t.start_at).getTime() - SKEN_REZERVA_PRED_ZACETKOM_MS).toISOString()]);
           if (u.rows.length) {
             t.status = "used"; t.scan_device = d.zaznamek; t.used_at = u.rows[0].used_at; t.used_by_user_id = req.user.userId;
-            rez = { result: "ok", used_at: iso(t.used_at), table_service_created: u.rows[0].table_service_created };
-            if (u.rows[0].table_service_id) strezbeZaPush.push(u.rows[0].table_service_id);
+            rez = { result: "ok", used_at: iso(t.used_at), table_service_created: false };   // Table service odstranjen (4. 12. 2026); polje za star iOS
           } else {
             // Med branjem in pisanjem je vstopnico nekdo spremenil: preberi dejansko stanje.
             const z = await skenPool.query("SELECT serial, status, used_at, used_by_user_id, scan_device FROM tickets WHERE id = $1", [t.id]);
@@ -9421,74 +9366,18 @@ app.post("/business/tickets/scan-batch", requireAuthSken, requireClubSken("owner
     const stevilo = (r) => rezultati.filter(x => x.result === r).length;
     console.log(`Sken-batch: klub ${klub}, uporabnik ${req.user.userId}: ${n} skenov, ok ${stevilo("ok")}, already_used ${stevilo("already_used")}, transferred ${stevilo("transferred")}, not_today ${stevilo("not_today")}, error ${stevilo("error")}`);
     res.status(200).json({ results: rezultati });
-    if (strezbeZaPush.length) void pushStrezba(klub, strezbeZaPush);   // po odgovoru, brez await (I29)
     return;
   } catch (e) { return odgovoriNaNapako(res, e, "POST /business/tickets/scan-batch"); }
 });
 
 // ---------------------------
-// STREZBA VIP MIZ (migracija 038, invarianta I27; issue #176, Martin 9. 10. 2026)
+// TABLE SERVICE ODSTRANJEN (Martin 4. 12. 2026, DECISIONS 2026-12-04; prej migracija 038, I27)
 // ---------------------------
-// Strezba nastane SAMO iz skena VIP vstopnice (STREZBA_CTE v /scan in scan-batch), nikoli iz nakupa ali rezervacije po telefonu. Natakar (bartender),
-// manager in lastnik jo vidijo in oznacijo kot dostavljeno; vratar ne. Odgovori nosijo SAMO mizo, sedeze, paket, opis in case (+ uporabnisko ime
-// ZAPOSLENEGA, ki je dostavil), nikoli kupca ali imetnika vstopnice: stolpci so naštevani, tabela kupca ne hrani.
-const STREZBA_STOLPCI = `ts.id, ts.order_id, ts.table_label, ts.table_seats, ts.package_name, ts.package_description, ts.scanned_at, ts.delivered_at,
-  du.username AS delivered_by_username`;
-const STREZBA_IZ = `FROM table_service ts LEFT JOIN users du ON du.id = ts.delivered_by_user_id`;
-
-// GET /business/events/:id/table-service — owner, manager, bartender (vratar 403). Tuj ali neobstojec dogodek: 404.
-// Nedostavljene najprej (po scanned_at), nato dostavljene (po scanned_at).
-app.get("/business/events/:id/table-service", requireAuth, requireClub("owner", "manager", "bartender"), async (req, res) => {
-  try {
-    const id = celoId4(req.params.id);
-    if (!id) return res.status(400).send("Invalid event id.");
-    const klub = await mojKlubId(req);
-    if (!klub) return res.status(404).send("Club not found.");
-    const e = await pool.query("SELECT 1 FROM events WHERE id = $1 AND club_id = $2", [id, klub]);
-    if (!e.rows.length) return res.status(404).send("Event not found.");
-    const r = await pool.query(
-      `SELECT ${STREZBA_STOLPCI} ${STREZBA_IZ}
-        WHERE ts.event_id = $1 AND ts.club_id = $2
-        ORDER BY (ts.delivered_at IS NOT NULL), ts.scanned_at, ts.id LIMIT 500`, [id, klub]);
-    return res.json({ items: r.rows });
-  } catch (e) { return odgovoriNaNapako(res, e, "GET /business/events/:id/table-service"); }
-});
-
-// PUT /business/table-service/:id { delivered: boolean } — owner, manager, bartender. Vrne posodobljen element (brez ovojnice).
-// true je idempotenten (cas in dostavitelj prvega klica ostaneta), false razveljavi. Strezba tujega kluba: 404.
-app.put("/business/table-service/:id", requireAuth, requireClub("owner", "manager", "bartender"), async (req, res) => {
-  try {
-    const id = celoId4(req.params.id);
-    if (!id) return res.status(400).send("Invalid id.");
-    const b = req.body;
-    if (!b || typeof b !== "object" || typeof b.delivered !== "boolean") return res.status(400).send("delivered must be true or false.");
-    const klub = await mojKlubId(req);
-    if (!klub) return res.status(404).send("Club not found.");
-    const r = await pool.query(
-      `WITH u AS (
-         UPDATE table_service SET
-                delivered_at = CASE WHEN $3::boolean THEN COALESCE(delivered_at, NOW()) END,
-                delivered_by_user_id = CASE WHEN $3::boolean THEN COALESCE(delivered_by_user_id, $4::int) END
-          WHERE id = $1 AND club_id = $2 RETURNING *)
-       SELECT ${STREZBA_STOLPCI} FROM u ts LEFT JOIN users du ON du.id = ts.delivered_by_user_id`,
-      [id, klub, b.delivered, req.user.userId]);
-    if (!r.rows.length) return res.status(404).send("Not found.");
-    console.log(`Strezba ${id}: ${b.delivered ? "dostavljeno" : "razveljavljeno"}, klub ${klub}, uporabnik ${req.user.userId}`);
-    return res.json(r.rows[0]);
-  } catch (e) { return odgovoriNaNapako(res, e, "PUT /business/table-service/:id"); }
-});
-
-// GET /me/table-service — zvonec natakarja/managerja/lastnika: nedostavljene strezbe vseh njegovih klubov za dogodke, ki tecejo (isti pogoj kot
-// pending_table_service v GET /me). Vloge iz baze ob vsakem klicu (I5); za vse ostale 200 s praznim seznamom.
-app.get("/me/table-service", requireAuth, async (req, res) => {
-  try {
-    const r = await pool.query(
-      `SELECT ts.id, ts.club_id, c.name AS club_name, ts.event_id, e.title AS event_title, ts.table_label, ts.package_name, ts.scanned_at
-         ${STREZBA_ZVONEC_IZ} ${STREZBA_ZVONEC_KJE}
-        ORDER BY ts.scanned_at, ts.id LIMIT 100`, [req.user.userId]);
-    return res.json({ items: r.rows });
-  } catch (e) { return odgovoriNaNapako(res, e, "GET /me/table-service"); }
-});
+// Sken ne ustvari vec strezbe, push `table_service` se ne poslje, vloga bartender se ne vabi. Poti ostanejo SAMO za star iOS na telefonih
+// (vsaj en TestFlight cikel, STATE): prazen seznam, PUT 404. Tabela table_service in njene vrstice ostanejo v bazi (brez DROP/DELETE).
+app.get("/business/events/:id/table-service", requireAuth, requireClub("owner", "manager", "bartender"), (req, res) => res.json({ items: [] }));
+app.put("/business/table-service/:id", requireAuth, (req, res) => res.status(404).send("Not found."));
+app.get("/me/table-service", requireAuth, (req, res) => res.json({ items: [] }));
 
 // ---------------------------
 // VIP MIZE S TLORISOM (migracija 025, Martinovo narocilo 1. 10. 2026)
@@ -9825,8 +9714,8 @@ async function vipDogodkaOdgovor(db, klub, eventId) {
   };
 }
 
-// GET /business/events/:id/vip — lastnik, manager in vratar (vratar mora videti rezervacije). Natakar NE (038, I27): booking nosi uporabnisko ime kupca,
-// rezervacija po telefonu pa ime gosta; natakar strezbo dobi iz GET /business/events/:id/table-service.
+// GET /business/events/:id/vip — lastnik, manager in vratar (vratar mora videti rezervacije). Vratar SAMO bere (4. 12. 2026): POST/DELETE .../hold ostaneta owner/manager.
+// Odgovor nikoli ne nosi e-naslovov: booking nosi uporabnisko ime kupca, rezervacija po telefonu pa ime gosta. Natakarja (ukinjen) ne spusti.
 // Tuj ali neobstojec dogodek: 404 (ne razkrivamo obstoja).
 app.get("/business/events/:id/vip", requireAuth, requireClub("owner", "manager", "doorman"), async (req, res) => {
   try {
@@ -10644,14 +10533,17 @@ app.get("/me/table-reservations", requireAuth, async (req, res) => {
 // ---------------------------
 // EKIPA KLUBA (migracija 009)
 // ---------------------------
-// Lastnik vabi managerje, vratarje in natakarje (bartender, 038); manager sme vabiti in odstranjevati
-// samo vratarje in natakarje. Od migracije 013 je dodajanje VABILO: uporabnik ga sprejme ali
+// Lastnik vabi managerje in vratarje (natakarjev ni vec, DECISIONS 2026-12-04); manager sme vabiti in odstranjevati
+// samo vratarje (in odstraniti stare natakarje). Od migracije 013 je dodajanje VABILO: uporabnik ga sprejme ali
 // zavrne v aplikaciji (My clubs -> zvonec), član nastane ob sprejemu. Povabljeni
 // mora že imeti Outly račun (po e-naslovu). Sodelavec je lahko v največ eni
 // ekipi in lastnik kluba ne more biti hkrati član druge.
-const VLOGE_EKIPE = ["manager", "doorman", "bartender"];
+// Vloge, ki jih je mogoce VABITI. Bartender (038) od 4. 12. 2026 ni vec (Table service odstranjen, DECISIONS 2026-12-04): novo vabilo 400.
+// Obstojeci clani bartender ostanejo (brez migracije), zato ga VLOGE_OSEBJE se vedno pozna: manager ga sme odstraniti / preklicati staro vabilo.
+const VLOGE_EKIPE = ["manager", "doorman"];
 // Osebje, ki ga sme vabiti in odstranjevati tudi manager (manager le osebje, managerja samo lastnik).
 const VLOGE_OSEBJE = ["doorman", "bartender"];
+const VLOGA_BARTENDER_UKINJENA = { error: "role_removed", message: "The bartender role no longer exists. Invite as manager or doorman." };
 
 async function seznamEkipe(clubId) {
   const r = await pool.query(
@@ -10726,7 +10618,8 @@ app.post("/business/team", requireAuth, requireClub("owner", "manager"), omeji({
     const email = typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
     const role = typeof b.role === "string" ? b.role.trim().toLowerCase() : "";
     if (!email || !email.includes("@")) return res.status(400).send("Valid email is required.");
-    if (!VLOGE_EKIPE.includes(role)) return res.status(400).send("role must be manager, doorman or bartender.");
+    if (role === "bartender") return res.status(400).json(VLOGA_BARTENDER_UKINJENA);
+    if (!VLOGE_EKIPE.includes(role)) return res.status(400).send("role must be manager or doorman.");
     if (req.klub.role === "manager" && !VLOGE_OSEBJE.includes(role)) {
       return res.status(403).send("Only the club owner can invite managers.");
     }
@@ -10839,6 +10732,8 @@ app.post("/me/invites/:id/accept", requireAuth, async (req, res) => {
     );
     if (i.rows.length === 0) { await client.query("ROLLBACK"); return res.status(404).send("Invitation not found or no longer pending."); }
     const v = i.rows[0];
+    // Staro cakajoce vabilo z ukinjeno vlogo (bartender) ne ustvari clana; uporabnik ga lahko zavrne.
+    if (v.role === "bartender") { await client.query("ROLLBACK"); return res.status(400).json(VLOGA_BARTENDER_UKINJENA); }
     const lastnik = await client.query("SELECT id FROM clubs WHERE owner_user_id=$1 LIMIT 1", [req.user.userId]);
     if (lastnik.rows.length) { await client.query("ROLLBACK"); return res.status(409).json({ error: "is_owner", message: "You own a club and can't join another team." }); }
     // Od 018: sme biti v vec ekipah; blokira samo clanstvo v TEM klubu. Vabila drugih klubov ostanejo cakajoca.
