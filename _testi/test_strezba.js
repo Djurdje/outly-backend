@@ -174,12 +174,19 @@ async function api(method, p, token, body, glave) {
       ["POST", "/business/tickets/scan", { qr: vip[5].qr }], ["POST", "/business/tickets/scan-batch", { scans: [] }], ["GET", `/business/events/${E1}/vip`],
       ["GET", "/business/team"], ["POST", "/business/team", { email: "novi@outly.si", role: "doorman" }], ["PUT", `/business/events/${E1}/vip`, { enabled: true }],
       ["POST", `/business/events/${E1}/tables/${M3}/hold`, { guest_name: "X" }], ["DELETE", `/business/events/${E1}/tables/${M2}/hold`],
+      ["GET", `/business/events/${E1}/tickets`], ["GET", `/business/events/${E1}/scan-list`], ["GET", "/business/scan-key"],
+      ["GET", "/business/sales"], ["GET", "/business/activity"], ["GET", "/business/vip"],
     ];
     for (const [m, pot, telo] of zavrnjeno) {
       r = await api(m, pot, T.natakar, telo);
       assert(r.status === 403, `natakar: ${m} ${pot.replace(/\d+/g, ":n")} -> 403`, [r.status, r.body]);
     }
     assert((await pool.query("SELECT status FROM tickets WHERE id=$1", [vip[5].id])).rows[0].status === "valid", "natakar ni mogel skenirati (vstopnica ostane valid)");
+    r = await api("GET", "/business/events", T.natakar);
+    assert(r.status === 200 && Array.isArray(r.body) && r.body.some(e => e.id === E1), "natakar: GET /business/events -> 200 (kot prej)", r.status);
+    assert(!/@|kupecana/i.test(JSON.stringify(r.body)), "GET /business/events za natakarja brez podatkov kupcev");
+    r = await api("GET", "/business/clubs/me", T.natakar);
+    assert(r.status === 200 && r.body.my_role === "bartender", "natakar: GET /business/clubs/me 200, my_role bartender (kot prej)", r.body.my_role);
 
     console.log("\n# 4. Vratar: rezervacije miz samo za branje");
     r = await api("GET", "/business/events", T.doorman);
