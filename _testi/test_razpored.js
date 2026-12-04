@@ -13,7 +13,7 @@
  *  6  izjeme po dogodku (PUT /business/events/:id/vip): vklop; izjeme (cena, izklop) veljajo tudi za mize dogodka, miza drugega dogodka 404; klubski PUT /business/vip se mize dogodka NE dotakne
  *  7  javni GET /events/:id/vip in vip_from_cents kazeta mize dogodka; nakup mize dogodka (vstopnic = seats), I13 (druga prodaja 409, 6 vzporednih -> 1)
  *  8  miza drugega dogodka / klubska miza pri razporedu dogodka -> 404; rezervacija po telefonu na mizi dogodka
- *  9  preklop nazaj na club: miza z narocilom arhivirana (narocilo veljavno, sken dela, strezba nastane), ostale pobrisane
+ *  9  preklop nazaj na club: miza z narocilom arhivirana (narocilo veljavno, sken dela, strezba ne nastane), ostale pobrisane
  * 10  navaden klub: GET /events/:id/vip nespremenjen (regresija), klubski nakup dela, razpored dogodka mu je dovoljen, klubske mize ostanejo
  * 11  baza: FK CASCADE, unikatna oznaka po dogodku, CHECK vira, club_id mize dogodka = events.club_id
  * 12  tek: nakup mize proti odstranitvi mize iz razporeda (PUT vedno 200, nakup 201 ali 404; narocilo => arhivirana, sicer izbrisana)
@@ -463,16 +463,16 @@ const nakup = (eid, mid, tok, telo) => api("POST", `/events/${eid}/tables/${mid}
     assert(r.status === 400 || r.status === 404, "nakup pobrisane mize -> 4xx", r.status);
     r = await nakup(EA, IDS_A.T2, T.cene, { package_id: PAKET });
     assert(r.status === 404, "nakup arhivirane mize -> 404", [r.status, r.besedilo]);
-    // Sken VIP vstopnice mize dogodka po preklopu: dela, strezba nastane.
+    // Sken VIP vstopnice mize dogodka po preklopu: dela, strezba ne nastane (Table service odstranjen 4. 12. 2026).
     const moje = (await api("GET", "/me/tickets", T.ana)).body.filter(t => t.event_id === EA);
     assert(moje.length === 4 && moje.every(t => t.is_vip && t.table_label === "T1" && t.qr), "ana: 4 VIP vstopnice T1 z QR (posnetek oznake v narocilu)", moje.map(t => [t.is_vip, t.table_label]));
     r = await api("POST", "/business/tickets/scan", T.orgdoor, { qr: moje[0].qr });
     assert(r.status === 200 && r.body.result === "ok" && r.body.ticket.is_vip === true, "vratar organizatorja skenira VIP vstopnico mize dogodka (po preklopu) -> ok", r.body);
-    assert(r.body.table_service_created === true, "strezba nastane (table_service_created)", r.body.table_service_created);
-    const ts = (await pool.query("SELECT table_label, table_seats, package_name FROM table_service WHERE order_id=$1", [O_ANA])).rows;
-    assert(ts.length === 1 && ts[0].table_label === "T1" && ts[0].table_seats === 4 && ts[0].package_name === "Vodka 0,7 l", "table_service: T1 / 4 / paket", ts);
+    assert(r.body.table_service_created === false, "strezba ne nastane (table_service_created = false)", r.body.table_service_created);
+    const ts = (await pool.query("SELECT table_label FROM table_service WHERE order_id=$1", [O_ANA])).rows;
+    assert(ts.length === 0, "table_service: brez vrstice", ts);
     r = await api("GET", `/business/events/${EA}/table-service`, T.orgbar);
-    assert(r.status === 200 && r.body.items.length === 1 && r.body.items[0].table_label === "T1", "natakar organizatorja vidi strezbo mize dogodka", r.body);
+    assert(r.status === 200 && r.body.items.length === 0, "natakar organizatorja: seznam strezbe je prazen", r.body);
     // Ponovni preklop na event: nov razpored, stara arhivirana miza se ne zaplete
     r = await api("PUT", `/business/events/${EA}/vip-layout`, T.orgown, { source: "event", floor_plan: PLAN_A, tables: [M("T1", 2, 5), M("T2", 6, 5)] });
     assert(r.status === 200 && r.body.tables.filter(t => !t.archived).length === 2 && r.body.tables.filter(t => t.archived).length === 2, "ponovni preklop na event z isto oznako T1 kot arhivirana miza -> 200 (arhivirane niso v unikatnem indeksu)", [r.status, r.besedilo]);

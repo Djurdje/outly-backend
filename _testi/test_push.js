@@ -291,7 +291,7 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM table_service")).rows[0].n === 0, "sken ne vstavi nobene vrstice v table_service");
     // Negativna trditev je vezana na pozitiven push, ki gre za njim (prenos vstopnice): sele ko je njegov povzetek v dnevniku, trdimo, da je bil edini zahtevek.
     p0 = stPush("ticket_received");
-    r = await prenesi(T.kupec2, "prejemnik@outly.si");
+    r = await prenesi(T.kupec2, "doorman@outly.si");
     assert(r.status === 200 && r.body.result === "ok", "prenos vstopnice (pozitivna zveza)", r.body);
     assert(await pocakajPush("ticket_received", p0), "prenos: povzetek pusha v dnevniku");
     assert(zahteve.length === 1 && zahteve[0].json.outly.type === "ticket_received", "po 4 VIP skenih je na APNs samo push prenosa: noben push table_service", zahteve.map(z => z.json.outly.type));
