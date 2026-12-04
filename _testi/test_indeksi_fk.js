@@ -33,7 +33,7 @@ const IZJEME = {};
 const SKUPAJ_PISANE = [
   ["orders", "events", "tickets"],                          // nakup, Stripe webhook (sprozilec rezerviraj_zalogo / sprosti_zalogo), pavza prodaje
   ["orders", "tickets", "guest_lists"],                     // guest lista (guestListaVhod), preklic liste
-  ["tickets", "table_service"],                             // sken: UPDATE tickets + INSERT table_service v enem stavku (STREZBA_CTE)
+  ["tickets", "table_service"],                             // sken: UPDATE tickets (INSERT table_service ukinjen 4. 12. 2026; tabela in indeks ostaneta)
   ["tickets", "ticket_transfers", "orders"],                // prenos vstopnice, prevzem gostujocih narocil ob prijavi (CTE)
   ["tickets", "guest_list_members", "guest_lists"],         // guest lista: povabila, odstranitev, preklic, izbris gostitelja
   ["club_tables", "table_holds", "events"],                 // PUT /business/events/:id/vip-layout

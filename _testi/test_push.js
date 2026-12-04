@@ -7,7 +7,7 @@
  * LAZNI APNs: http2.createSecureServer na localhostu s samopodpisanim certifikatom, ustvarjenim v testu (openssl); backend mu zaupa prek
  * NODE_EXTRA_CA_CERTS (nastavitev procesa, ne kode: produkcija ostane nespremenjena), APNS_HOST kaze nanj. Testni kljuc je P-256 (APNS_KEY_P8 = base64 .p8).
  * Pokriva: (g) POST/DELETE /me/devices; (a) JWT (kid, iss, iat, podpis ieee-p1363), glave, payload; (b) 410 / BadDeviceToken oznacita invalid_at, naslednji dogodek
- * takemu zetonu ne poslje, ponovna registracija ga vrne; (c) strezba VIP mize: lastnik + manager + natakar, NE vratar/kupec/tuj natakar, brez osebnih podatkov;
+ * takemu zetonu ne poslje, ponovna registracija ga vrne; (c) strezbe ni vec (sken ne ustvari vrstice ne pusha; 4. 12. 2026) + glave/JWT/neveljavni zetoni na pushu prenosa vstopnice;
  * (d) prenos vstopnice, objava dogodka sledilcu, vabilo na guest listo; (e) brez APNS_* vse dela enako, push se ne poslje; (f) APNs, ki ne odgovori / vrne 500 /
  * prekine povezavo, sken ne upocasni in ne podre.
  */
@@ -260,28 +260,69 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     const pricakovani = (...ime) => ime.map(zet).sort();
 
     // ------------------------------------------------------------------------------------------------------------------
-    console.log("\n# (c) Strezba VIP mize: lastnik + manager + natakar, NE vratar / kupec / tuj natakar");
+    console.log("\n# (c) Table service je odstranjen (4. 12. 2026): sken ne ustvari strezbe in ne sprozi pusha; (a) (b) glave, JWT in neveljavni zetoni na pushu prenosa vstopnice");
     zahteve.length = 0;
     const skeniraj = async (tok, qr) => { const t0 = Date.now(); const x = await api("POST", "/business/tickets/scan", tok, { qr }); x.ms = Date.now() - t0; return x; };
-    let p0 = stPush("table_service");
+    let p0, q0, n = 0;
+    // Sprozilec pusha za preizkuse APNs: prenos navadne vstopnice na racun prejemnika (ticket_received). Vsak klic kupi novo vstopnico na svezem dogodku.
+    let nPren = 0;
+    const prenesi = async (tokPosiljatelja, emailPrejemnika) => {
+      const ev = (await pool.query(
+        `INSERT INTO events (club_id, title, poster_url, start_at, status, ticket_price_cents, capacity, vip_enabled)
+         VALUES (1, $1, 'https://example.com/p.jpg', NOW() + INTERVAL '2 hours', 'published', 1500, 100, FALSE) RETURNING id`, [`Prenos ${++nPren}`])).rows[0].id;
+      const k = await api("POST", `/events/${ev}/orders`, tokPosiljatelja, { quantity: 1 });
+      assert(k.status === 201, "nakup navadne vstopnice za prenos", k.body);
+      const t = (await api("GET", "/me/tickets", tokPosiljatelja)).body.find(x => x.event_id === ev);
+      const t0 = Date.now();
+      const x = await api("POST", `/tickets/${t.id}/transfer`, tokPosiljatelja, { email: emailPrejemnika });
+      x.ms = Date.now() - t0; x.ticketId = t.id;
+      return x;
+    };
+    // c1: sken VIP vstopnice ne ustvari strezbe (sken, sken druge vstopnice istega narocila, scan-batch), polje table_service_created je vedno false, push table_service ne gre
     r = await skeniraj(T.doorman, qrZa(O[0])[0].qr);
-    assert(r.status === 200 && r.body.result === "ok" && r.body.table_service_created === true, "vratar skenira VIP vstopnico T1 -> ok, table_service_created", r.body);
-    assert(!("table_service_id" in r.body) && !("table_service_id" in r.body.ticket), "odgovor skena ostane enak: brez novega polja table_service_id");
-    const S1 = (await pool.query("SELECT id FROM table_service WHERE order_id=$1", [O[0]])).rows[0].id;
-    const prvi = ["L1", "M1", "M2-410", "N1", "N2-bad", "N3-topic", "N4-badtopic", "N5-500"];
-    assert(await pocakajPush("table_service", p0), "backend je koncal posiljanje (povzetek v dnevniku)");
-    assert(JSON.stringify(zetoniPo(zahteve)) === JSON.stringify(pricakovani(...prvi)), "prejemniki: lastnik (1) + manager (2) + natakar (5 naprav); NIC vratar, kupca, tujega natakarja/lastnika", zahteve.map(z => z.zeton.slice(0, 6)));
-    const z0 = zahteve.find(z => z.zeton === zet("L1"));
-    assert(z0.json.outly.type === "table_service" && z0.json.outly.id === S1 && typeof z0.json.outly.id === "number", "payload: outly.type table_service, outly.id = id strezbe (stevilo)", z0.json);
-    assert(z0.json.aps.alert["loc-key"] === "VIP table %@ is ready to be served" && JSON.stringify(z0.json.aps.alert["loc-args"]) === JSON.stringify(["T1"]) && z0.json.aps.alert["title-loc-key"] === "VIP table" && z0.json.aps.sound === "default",
-      "payload: loc-key (angleski niz), loc-args [oznaka mize], title-loc-key, sound", z0.json.aps);
-    assert(!/kupec|@|outly\.si|Jameson|Red Bull/i.test(z0.telo.replace(/%@/g, "")), "payload NE vsebuje imena, uporabniskega imena, e-naslova kupca (niti paketa) - I27", z0.telo);
+    assert(r.status === 200 && r.body.result === "ok" && r.body.table_service_created === false, "vratar skenira VIP vstopnico T1 -> ok, table_service_created = false", r.body);
+    assert(!("table_service_id" in r.body) && !("table_service_id" in r.body.ticket), "odgovor skena brez polja table_service_id");
+    r = await skeniraj(T.doorman, qrZa(O[0])[1].qr);
+    assert(r.status === 200 && r.body.table_service_created === false, "druga vstopnica istega narocila: ok, table_service_created = false");
+    const sken = (qr, minut) => ({ client_scan_id: `cs-push-${++n}`, qr, scanned_at: new Date(Date.now() - minut * 60000).toISOString(), device_id: "telefon-push-1" });
+    r = await api("POST", "/business/tickets/scan-batch", T.doorman, { scans: [sken(qrZa(O[1])[0].qr, 5), sken(qrZa(O[2])[0].qr, 4), sken(qrZa(O[3])[0].qr, 120)] });
+    assert(r.status === 200 && r.body.results.every(x => x.result === "ok" && x.table_service_created === false), "scan-batch: 3 VIP skeni (tudi star 2 h), vsi ok, table_service_created = false", r.body);
+    assert(!JSON.stringify(r.body).includes("table_service_id"), "odgovor scan-batch brez table_service_id");
+    assert((await pool.query("SELECT COUNT(*)::int AS n FROM table_service")).rows[0].n === 0, "sken ne vstavi nobene vrstice v table_service");
+    // Negativna trditev je vezana na pozitiven push, ki gre za njim (prenos vstopnice): sele ko je njegov povzetek v dnevniku, trdimo, da je bil edini zahtevek.
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec2, "doorman@outly.si");
+    assert(r.status === 200 && r.body.result === "ok", "prenos vstopnice (pozitivna zveza)", r.body);
+    assert(await pocakajPush("ticket_received", p0), "prenos: povzetek pusha v dnevniku");
+    assert(zahteve.length === 1 && zahteve[0].json.outly.type === "ticket_received", "po 4 VIP skenih je na APNs samo push prenosa: noben push table_service", zahteve.map(z => z.json.outly.type));
+    assert(!/\[push\] table_service/.test(srv.log), "dnevnik nima nobene vrstice »[push] table_service«");
+    // Zvonec in seznami: prazni, tudi za natakarja/managerja/lastnika; PUT 404; znacka 0
+    for (const k of ["lastnik", "manager", "natakar", "doorman", "kupec"]) {
+      r = await api("GET", "/me/table-service", T[k]);
+      assert(r.status === 200 && Array.isArray(r.body.items) && r.body.items.length === 0, `GET /me/table-service (${k}): 200 { items: [] }`, r.body);
+      r = await api("GET", "/me", T[k]);
+      assert(r.status === 200 && r.body.pending_table_service === 0, `GET /me (${k}): pending_table_service = 0`, r.body.pending_table_service);
+    }
+    for (const k of ["lastnik", "manager", "natakar"]) {
+      r = await api("GET", `/business/events/${E1}/table-service`, T[k]);
+      assert(r.status === 200 && Array.isArray(r.body.items) && r.body.items.length === 0, `GET /business/events/:id/table-service (${k}): 200 { items: [] }`, r.body);
+    }
+    r = await api("PUT", "/business/table-service/1", T.lastnik, { delivered: true });
+    assert(r.status === 404, "PUT /business/table-service/:id -> 404", r.status);
+    // (a) glave in JWT: prenos na natakarjev racun (5 naprav z razlicnim vedenjem lazne APNs)
+    zahteve.length = 0;
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec, "natakar@outly.si");
+    assert(r.status === 200, "prenos na racun z 5 napravami", r.body);
+    const prvi = ["N1", "N2-bad", "N3-topic", "N4-badtopic", "N5-500"];
+    assert(await pocakajPush("ticket_received", p0), "backend je koncal posiljanje (povzetek v dnevniku)");
+    assert(JSON.stringify(zetoniPo(zahteve)) === JSON.stringify(pricakovani(...prvi)), "prejemnik: vse naprave prejemnika (5); nihce drug", zetoniPo(zahteve).map(z => z.slice(0, 6)));
+    const z0 = zahteve.find(z => z.zeton === zet("N1"));
+    assert(z0.json.outly.type === "ticket_received" && z0.json.outly.id === r.ticketId, "payload: outly.type ticket_received, outly.id = id vstopnice", z0.json);
     assert(Object.keys(z0.json).sort().join() === "aps,outly" && Object.keys(z0.json.outly).sort().join() === "id,type", "payload ima samo aps + outly { type, id }");
-    // (a) glave in JWT
     const g0 = z0.glave;
-    assert(g0[":method"] === "POST" && g0[":path"] === `/3/device/${zet("L1")}` && g0["apns-topic"] === "si.outly.app" && g0["apns-push-type"] === "alert" && g0["apns-priority"] === "10",
+    assert(g0[":method"] === "POST" && g0[":path"] === `/3/device/${zet("N1")}` && g0["apns-topic"] === "si.outly.app" && g0["apns-push-type"] === "alert" && g0["apns-priority"] === "10",
       "(a) glave: POST /3/device/<zeton>, apns-topic si.outly.app, apns-push-type alert, apns-priority 10", g0);
-    assert(/^\d+$/.test(g0["apns-expiration"]) && Number(g0["apns-expiration"]) > Date.now() / 1000 + 3000 && Number(g0["apns-expiration"]) <= Date.now() / 1000 + 3700, "(a) strezba ima apns-expiration (~1 h)", g0["apns-expiration"]);
     const auth = String(g0.authorization);
     assert(auth.startsWith("bearer "), "(a) authorization: bearer <jwt>", auth.slice(0, 12));
     const [jh, jp, js] = auth.slice(7).split(".");
@@ -292,81 +333,31 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     assert(podpis.length === 64, "(a) podpis je 64 bajtov (ieee-p1363), NE DER", podpis.length);
     assert(crypto.verify("sha256", Buffer.from(jh + "." + jp), { key: apnsKljuc.publicKey, dsaEncoding: "ieee-p1363" }, podpis), "(a) podpis JWT se preveri z JAVNIM ključem APNs ključa");
     assert(zahteve.every(z => z.glave.authorization === auth), "(a) JWT je predpomnjen: vsi zahtevki isti zeton");
-    // (b) neveljavni so oznaceni ze, ko je v dnevniku povzetek 1. pusha (UPDATE je pred zapisom): 410 Unregistered in 400 BadDeviceToken
-    const neveljavni = (await pool.query("SELECT token FROM device_tokens WHERE invalid_at IS NOT NULL ORDER BY token")).rows.map(x => x.token);
-    assert(JSON.stringify(neveljavni) === JSON.stringify(pricakovani("M2-410", "N2-bad")), "(b) neveljavni: 410 Unregistered, 400 BadDeviceToken; NE DeviceTokenNotForTopic (napaka nastavitve), NE BadTopic, NE 500", neveljavni.map(t => t.slice(0, 6)));
-    // Druga vstopnica istega narocila: NIC. Negativna trditev je vezana na pozitiven push, ki gre za njim (sken T2): sele ko je njegov povzetek v dnevniku,
-    // preverimo, da so vsi zahtevki od T2 (push druge vstopnice bi imel oznako T1).
+    // (b) neveljavni so oznaceni ze, ko je v dnevniku povzetek pusha (UPDATE je pred zapisom): 400 BadDeviceToken (1 od 5: pod mejo varovala)
+    let neveljavni = (await pool.query("SELECT token FROM device_tokens WHERE invalid_at IS NOT NULL ORDER BY token")).rows.map(x => x.token);
+    assert(JSON.stringify(neveljavni) === JSON.stringify(pricakovani("N2-bad")), "(b) neveljavni: 400 BadDeviceToken; NE DeviceTokenNotForTopic (napaka nastavitve), NE BadTopic, NE 500", neveljavni.map(t => t.slice(0, 6)));
     zahteve.length = 0;
-    r = await skeniraj(T.doorman, qrZa(O[0])[1].qr);
-    assert(r.status === 200 && r.body.table_service_created === false, "druga vstopnica istega narocila: ok, table_service_created = false");
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qrZa(O[1])[0].qr);
-    assert(r.status === 200 && r.body.table_service_created === true, "sken T2 (drugo narocilo) -> nova strezba");
-    const cakanih = ["L1", "M1", "N1", "N3-topic", "N4-badtopic", "N5-500"];
-    assert(await pocakajPush("table_service", p0), "(b) 2. push: povzetek v dnevniku");
-    assert(JSON.stringify(zetoniPo(zahteve)) === JSON.stringify(pricakovani(...cakanih)), "(b) 2. push NE gre na M2-410 in N2-bad; gre na veljavne in na zacasno neuspele (tudi DeviceTokenNotForTopic)", zahteve.map(z => z.zeton.slice(0, 6)));
-    assert(zahteve.every(z => z.json.aps.alert["loc-args"][0] === "T2"), "druga vstopnica istega narocila ni sprozila pusha (vsi zahtevki so za T2)", zahteve.map(z => z.json.aps.alert["loc-args"][0]));
-    assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 2, "(b) DeviceTokenNotForTopic, BadTopic in 500 zetona NE oznacijo kot neveljavnega");
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec2, "natakar@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "(b) 2. push: povzetek v dnevniku");
+    assert(JSON.stringify(zetoniPo(zahteve)) === JSON.stringify(pricakovani("N1", "N3-topic", "N4-badtopic", "N5-500")), "(b) 2. push NE gre na N2-bad; gre na veljavne in na zacasno neuspele (tudi DeviceTokenNotForTopic)", zetoniPo(zahteve).map(z => z.slice(0, 6)));
+    assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 1, "(b) DeviceTokenNotForTopic, BadTopic in 500 zetona NE oznacijo kot neveljavne");
     assert(/\[push\] APNs: status 400 razlog DeviceTokenNotForTopic \(preveri APNS_TOPIC/.test(srv.log), "DeviceTokenNotForTopic: opozorilo o nastavitvi topica v dnevniku");
+    // 410 Unregistered: manager ima M1 (ok) in M2-410
+    zahteve.length = 0;
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec, "manager@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "(b) prenos na managerja: povzetek v dnevniku");
+    neveljavni = (await pool.query("SELECT token FROM device_tokens WHERE invalid_at IS NOT NULL ORDER BY token")).rows.map(x => x.token);
+    assert(JSON.stringify(neveljavni) === JSON.stringify(pricakovani("M2-410", "N2-bad")), "(b) 410 Unregistered tudi oznacen", neveljavni.map(t => t.slice(0, 6)));
     // ponovna registracija vrne M2-410
     r = await api("POST", "/me/devices", T.manager, { token: zet("M2-410") });
     assert(r.status === 200 && (await pool.query("SELECT invalid_at FROM device_tokens WHERE token=$1", [zet("M2-410")])).rows[0].invalid_at === null, "(b) ponovna registracija postavi invalid_at na NULL");
     zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qrZa(O[2])[0].qr);
-    assert(r.body.table_service_created === true, "sken T3 -> nova strezba");
-    assert(await pocakajPush("table_service", p0), "(b) push za T3: povzetek v dnevniku");
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec2, "manager@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "(b) push po ponovni registraciji: povzetek v dnevniku");
     assert(urejeniZahtevki(zet("M2-410")).length === 1, "(b) po ponovni registraciji M2-410 spet dobi push (in ga 410 zopet oznaci)");
-    // sken brez povezave
-    zahteve.length = 0;
-    let n = 0;
-    const sken = (qr, minut) => ({ client_scan_id: `cs-push-${++n}`, qr, scanned_at: new Date(Date.now() - minut * 60000).toISOString(), device_id: "telefon-push-1" });
-    p0 = stPush("table_service");
-    r = await api("POST", "/business/tickets/scan-batch", T.doorman, { scans: [sken(qrZa(O[3])[0].qr, 5), sken(qrZa(O[3])[1].qr, 5), sken(qrZa(O[4])[0].qr, 4)] });
-    assert(r.status === 200 && r.body.results.every(x => x.result === "ok") && r.body.results[0].table_service_created === true && r.body.results[1].table_service_created === false, "scan-batch: 2 novi strezbi (T4, T5), druga vstopnica T4 ne", r.body.results);
-    assert(!JSON.stringify(r.body).includes("table_service_id"), "odgovor scan-batch brez table_service_id");
-    assert(await pocakajPush("table_service", p0, 2), "scan-batch: push za vsako novo strezbo (T4, T5): 2 povzetka v dnevniku");
-    const poOznaki = (oznaka) => zahteve.filter(z => z.json.aps.alert["loc-args"][0] === oznaka);
-    assert(poOznaki("T4").length === 6 && poOznaki("T5").length === 6 && zahteve.every(z => ["T4", "T5"].includes(z.json.aps.alert["loc-args"][0])), "scan-batch: obvestila za T4 in T5, ne za drugo vstopnico T4", zahteve.map(z => z.json.aps.alert["loc-args"][0]));
-    // Star sken brez povezave (2 h): strezba nastane, push ne (zastarelo)
-    await pool.query("UPDATE tickets SET created_at = NOW() - INTERVAL '5 hours' WHERE order_id = $1", [O[5]]);
-    zahteve.length = 0;
-    let q0 = stPreskoceno("table_service");
-    r = await api("POST", "/business/tickets/scan-batch", T.doorman, { scans: [sken(qrZa(O[5])[0].qr, 120)] });
-    assert(r.status === 200 && r.body.results[0].result === "ok" && r.body.results[0].table_service_created === true, "star sken brez povezave (2 h): strezba nastane");
-    assert(await pocakajPreskok("table_service", q0), "zastarela strezba: backend zapise »preskoceno«");
-    assert(zahteve.length === 0, "zastarela strezba (sken star 2 h) pusha NE sprozi", zahteve.length);
-    // Seznam ostane: strezba je v bazi
-    assert((await pool.query("SELECT COUNT(*)::int AS n FROM table_service")).rows[0].n === 6, "v bazi je 6 strezb (T1-T6)");
-    // vloga iz baze ob posiljanju: odstranjen natakar ne dobi vec
-    await pool.query("DELETE FROM club_members WHERE user_id = $1", [U.natakar]);
-    zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qrZa(O[6])[0].qr);
-    assert(r.body.table_service_created === true, "sken T7 -> nova strezba");
-    assert(await pocakajPush("table_service", p0), "push po odstranitvi natakarja: povzetek v dnevniku");
-    assert(zahteve.length === 2 && zahteve.every(z => [zet("L1"), zet("M1")].includes(z.zeton)), "odstranjen natakar (clanstvo v bazi) push NE dobi vec (vloga ob posiljanju, I5)", zahteve.map(z => z.zeton.slice(0, 6)));
-    await pool.query("INSERT INTO club_members (club_id, user_id, role) VALUES (1, $1, 'bartender')", [U.natakar]);
-    // Strezba, ki je v zvoncu se ne bi bilo (dogodek zacne cez 10 h; zvonec od 2 h pred zacetkom): push se ne poslje, seznam strezbe pa ostane enak kot doslej.
-    const E6 = (await pool.query(
-      `INSERT INTO events (club_id, title, poster_url, start_at, status, ticket_price_cents, capacity, vip_enabled)
-       VALUES (1, 'Push zgodnji', 'https://example.com/p.jpg', NOW() + INTERVAL '10 hours', 'published', 1500, 100, FALSE) RETURNING id`)).rows[0].id;
-    await api("PUT", `/business/events/${E6}/vip`, T.lastnik, { enabled: true });
-    r = await api("POST", `/events/${E6}/tables/${M[0]}/orders`, T.kupec, { package_id: P1 });
-    assert(r.status === 201, "nakup mize na dogodku, ki se zacne cez 10 h", r.body);
-    const O6 = r.body.order.id;
-    const qr6 = (await api("GET", "/me/tickets", T.kupec)).body.find(t => t.order_id === O6 && t.is_vip).qr;
-    zahteve.length = 0;
-    q0 = stPreskoceno("table_service");
-    r = await skeniraj(T.doorman, qr6);
-    assert(r.status === 200 && r.body.result === "ok" && r.body.table_service_created === true, "sken 10 h pred zacetkom: ok, strezba nastane", r.body);
-    assert(await pocakajPreskok("table_service", q0), "sken 10 h pred zacetkom: backend zapise »preskoceno« (strezba ni vidna v zvoncu)");
-    assert(zahteve.length === 0, "sken 10 h pred zacetkom: NOBEN push", zahteve.length);
-    r = await api("GET", "/me/table-service", T.natakar);
-    assert(r.status === 200 && r.body.items.every(x => x.event_id !== E6), "zvonec (GET /me/table-service) strezbe te dogodka se ne kaze, kot doslej", r.body.items.map(x => x.event_id));
-    r = await api("GET", `/business/events/${E6}/table-service`, T.natakar);
-    assert(r.status === 200 && r.body.items.length === 1, "seznam strezbe dogodka (ni vezan na okno) jo kaze, kot doslej", r.body);
 
     // ------------------------------------------------------------------------------------------------------------------
     console.log("\n# (d) Prenos vstopnice, objava dogodka, vabilo na guest listo");
@@ -449,55 +440,45 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM guest_list_members WHERE user_id=$1 AND seen_at IS NULL AND removed_at IS NULL", [U.povabljenec])).rows[0].n === 1, "vabilo: vrstica v zvoncu (guest_list_members, seen_at NULL) je se vedno tu");
 
     // ------------------------------------------------------------------------------------------------------------------
-    console.log("\n# (f) APNs ne odgovori / 500 / prekine povezavo: sken ostane hiter in ne pade");
-    // Za 3 preizkuse (hang, 500, reset) potrebujemo nova VIP narocila: nakupi na novem dogodku.
-    const E4 = (await pool.query(
-      `INSERT INTO events (club_id, title, poster_url, start_at, status, ticket_price_cents, capacity, vip_enabled)
-       VALUES (1, 'Push noc 2', 'https://example.com/p.jpg', NOW() + INTERVAL '2 hours', 'published', 1500, 100, FALSE) RETURNING id`)).rows[0].id;
-    await api("PUT", `/business/events/${E4}/vip`, T.lastnik, { enabled: true });
-    const kupi4 = async (tok, i) => (await api("POST", `/events/${E4}/tables/${M[i]}/orders`, tok, { package_id: P1 })).body.order.id;
-    const O4 = [await kupi4(T.kupec, 0), await kupi4(T.kupec2, 1), await kupi4(T.kupec, 2), await kupi4(T.kupec2, 3)];
-    const vsi4 = [...(await api("GET", "/me/tickets", T.kupec)).body, ...(await api("GET", "/me/tickets", T.kupec2)).body].filter(t => t.event_id === E4 && t.is_vip);
-    const qr4 = (i) => vsi4.filter(t => t.order_id === O4[i])[0].qr;
+    console.log("\n# (f) APNs ne odgovori / 500 / prekine povezavo: zahtevek, ki sprozi push (prenos vstopnice), ostane hiter in ne pade");
     await pool.query("UPDATE device_tokens SET invalid_at = NULL");   // vsi zetoni spet veljavni
     // f1: APNs sprejme zahtevek, a ne odgovori
     rezim = "hang"; zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qr4(0));
-    assert(r.status === 200 && r.body.result === "ok" && r.body.table_service_created === true, "(f) APNs visi: sken -> 200 ok, strezba nastane", r.body);
-    assert(r.ms < APNS_TIMEOUT_MS - 800, `(f) sken NE caka na push (${r.ms} ms < ${APNS_TIMEOUT_MS - 800} ms; rok APNs je ${APNS_TIMEOUT_MS} ms)`, r.ms);
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec, "prejemnik@outly.si");
+    assert(r.status === 200 && r.body.result === "ok", "(f) APNs visi: prenos -> 200 ok", r.body);
+    assert(r.ms < APNS_TIMEOUT_MS - 800, `(f) prenos NE caka na push (${r.ms} ms < ${APNS_TIMEOUT_MS - 800} ms; rok APNs je ${APNS_TIMEOUT_MS} ms)`, r.ms);
     assert(await pocakaj(() => zahteve.length >= 1), "(f) push je bil poskusen (zahtevek je prispel na lazni APNs)");
+    r = await prenesi(T.kupec2, "prejemnik@outly.si");
     const t1 = Date.now();
     const m = await api("GET", "/me", T.lastnik);
-    r = await skeniraj(T.doorman, qr4(1));
-    assert(m.status === 200 && Date.now() - t1 < 1500, "(f) med visecim APNs GET /me in drugi sken odgovorita takoj", Date.now() - t1);
-    assert(r.status === 200 && r.body.table_service_created === true && r.ms < APNS_TIMEOUT_MS - 800, `(f) drugi sken med visecim APNs: 200 (${r.ms} ms)`, r.ms);
-    assert(await pocakajPush("table_service", p0, 2), "(f) po izteku roka APNs sta oba povzetka pusha v dnevniku (timeout je zakljucil posiljanje)");
+    assert(m.status === 200 && Date.now() - t1 < 1500, "(f) med visecim APNs GET /me odgovori takoj", Date.now() - t1);
+    assert(r.status === 200 && r.ms < APNS_TIMEOUT_MS - 800, `(f) drugi prenos med visecim APNs: 200 (${r.ms} ms)`, r.ms);
+    assert(await pocakajPush("ticket_received", p0, 2), "(f) po izteku roka APNs sta oba povzetka pusha v dnevniku (timeout je zakljucil posiljanje)");
     assert(zahteve.length > 0 && (await api("GET", "/me", T.lastnik)).status === 200, "(f) po izteku roka APNs je backend zdrav");
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 0, "(f) timeout zetonov NE oznaci kot neveljavnih");
     for (const s of viseci) { try { s.close(); } catch { /* ze zaprt */ } }
     viseci.clear();
     // f2: APNs vrne 500
     rezim = "500"; zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qr4(2));
-    assert(r.status === 200 && r.body.table_service_created === true && r.ms < 1500, `(f) APNs 500: sken 200 (${r.ms} ms)`, r.body);
-    assert(await pocakajPush("table_service", p0) && zahteve.length >= 1, "(f) push poskusen, APNs je odgovoril 500 (povzetek v dnevniku)");
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec, "prejemnik@outly.si");
+    assert(r.status === 200 && r.ms < 1500, `(f) APNs 500: prenos 200 (${r.ms} ms)`, r.body);
+    assert(await pocakajPush("ticket_received", p0) && zahteve.length >= 1, "(f) push poskusen, APNs je odgovoril 500 (povzetek v dnevniku)");
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 0, "(f) 500 zetonov NE oznaci kot neveljavnih");
     // f3: APNs prekine povezavo
     rezim = "reset"; zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qr4(3));
-    assert(r.status === 200 && r.body.table_service_created === true && r.ms < 1500, `(f) APNs prekine povezavo: sken 200 (${r.ms} ms)`, r.body);
-    assert(await pocakajPush("table_service", p0) && zahteve.length >= 1, "(f) push poskusen, povezava prekinjena (povzetek v dnevniku)");
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec2, "prejemnik@outly.si");
+    assert(r.status === 200 && r.ms < 1500, `(f) APNs prekine povezavo: prenos 200 (${r.ms} ms)`, r.body);
+    assert(await pocakajPush("ticket_received", p0) && zahteve.length >= 1, "(f) push poskusen, povezava prekinjena (povzetek v dnevniku)");
     assert((await api("GET", "/me", T.lastnik)).status === 200, "(f) backend po prekinjeni povezavi z APNs zdrav");
     // f4: okrevanje - nova seja
     rezim = "ok"; zahteve.length = 0;
-    p0 = stPush("table_service");
-    const zadnja = qrZa(O[7])[0].qr;
-    r = await skeniraj(T.doorman, zadnja);
-    assert(r.status === 200 && r.body.table_service_created === true, "(f) APNs spet dela: sken T8");
-    assert(await pocakajPush("table_service", p0) && zahteve.length >= 5, "(f) po okrevanju push spet gre (nova HTTP/2 seja)", zahteve.length);
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec, "natakar@outly.si");
+    assert(r.status === 200, "(f) APNs spet dela: prenos");
+    assert(await pocakajPush("ticket_received", p0) && zahteve.length >= 5, "(f) po okrevanju push spet gre (nova HTTP/2 seja; 5 naprav prejemnika)", zahteve.length);
 
     // ------------------------------------------------------------------------------------------------------------------
     console.log("\n# (h) Timeout enega zahtevka ne uniči ostalih (seja se ne zavrže po enem timeoutu)");
@@ -543,14 +524,6 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
 
     // ------------------------------------------------------------------------------------------------------------------
     console.log("\n# Varovalo pred mnozicnim oznacevanjem (napacno okolje/kljuc) in DeviceTokenNotForTopic");
-    const E7 = (await pool.query(
-      `INSERT INTO events (club_id, title, poster_url, start_at, status, ticket_price_cents, capacity, vip_enabled)
-       VALUES (1, 'Push varovalo', 'https://example.com/p.jpg', NOW() + INTERVAL '2 hours', 'published', 1500, 100, FALSE) RETURNING id`)).rows[0].id;
-    await api("PUT", `/business/events/${E7}/vip`, T.lastnik, { enabled: true });
-    const O7 = [];
-    for (let i = 0; i < 4; i++) { const x = await api("POST", `/events/${E7}/tables/${M[i]}/orders`, i % 2 ? T.kupec2 : T.kupec, { package_id: P1 }); O7.push(x.body.order.id); }
-    const vsi7 = [...(await api("GET", "/me/tickets", T.kupec)).body, ...(await api("GET", "/me/tickets", T.kupec2)).body].filter(t => t.event_id === E7 && t.is_vip);
-    const qr7 = (i) => vsi7.filter(t => t.order_id === O7[i])[0].qr;
     await pool.query("DELETE FROM device_tokens");   // samo lastnik, 10 naprav: natanko 10 zetonov v enem posiljanju
     rezim = "ok";
     const GR = Array.from({ length: 10 }, (_, i) => zet("GR" + i));
@@ -558,49 +531,34 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     for (const z of GR) { vedenje.set(z, BAD); r = await api("POST", "/me/devices", T.lastnik, { token: z }); }
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens")).rows[0].n === 10, "10 zetonov lastnika (meja na uporabnika)");
     const stAlarm = () => (srv.log.match(/\[push\] ALARM/g) || []).length;
-    const zadnjiPovzetek = () => srv.log.split("\n").filter(l => /\[push\] table_service: \d+ naprav/.test(l)).pop() || "";
-    const nova = async (i) => {   // nova VIP strezba na E7 (nakup mize + sken)
-      const x = await api("POST", `/events/${E7}/tables/${M[i]}/orders`, T.kupec, { package_id: P1 });
-      const qr = (await api("GET", "/me/tickets", T.kupec)).body.find(t => t.order_id === x.body.order.id && t.is_vip).qr;
-      return skeniraj(T.doorman, qr);
-    };
+    const zadnjiPovzetek = () => srv.log.split("\n").filter(l => /\[push\] ticket_received: \d+ naprav/.test(l)).pop() || "";
     // 1) vseh 10 zavrnjenih z BadDeviceToken (napacno okolje): NOBEN ne dobi invalid_at, alarm v dnevniku
     zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qr7(0));
-    assert(r.status === 200 && r.body.table_service_created === true, "sken: nova strezba (varovalo)");
-    assert(await pocakajPush("table_service", p0), "varovalo: povzetek pusha v dnevniku");
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec, "lastnik@outly.si");
+    assert(r.status === 200, "prenos na lastnika z 10 napravami (varovalo)", r.body);
+    assert(await pocakajPush("ticket_received", p0), "varovalo: povzetek pusha v dnevniku");
     assert(zahteve.length === 10, "varovalo: 10 zahtevkov na APNs, vsi so dobili 400 BadDeviceToken", zahteve.length);
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 0, "varovalo: ≥10 zetonov, vec kot polovica BadDeviceToken -> NOBEN ni oznacen (invalid_at ostane NULL)");
-    assert(/\[push\] ALARM: 10 od 10 zetonov zavrnjenih z BadDeviceToken v enem posiljanju \(table_service\), teh ne oznacim: verjetno napacno okolje\/kljuc/.test(srv.log), "varovalo: v dnevniku »[push] ALARM: ... verjetno napacno okolje/kljuc«");
+    assert(/\[push\] ALARM: 10 od 10 zetonov zavrnjenih z BadDeviceToken v enem posiljanju \(ticket_received\), teh ne oznacim: verjetno napacno okolje\/kljuc/.test(srv.log), "varovalo: v dnevniku »[push] ALARM: ... verjetno napacno okolje/kljuc«");
     assert(/neveljavnih 0, zavrnjenih 10,/.test(zadnjiPovzetek()), "varovalo: povzetek pove »neveljavnih 0, zavrnjenih 10« (zavrnjene steje tudi, ko jih ne oznaci)", zadnjiPovzetek());
     assert(stAlarm() === 1, "varovalo: natanko 1 ALARM", stAlarm());
     // 2) 4 od 10 z 410 Unregistered: oznaceni so ti 4 (410 se oznaci vedno), brez novega alarma
     GR.forEach((z, i) => vedenje.set(z, i < 4 ? NEREG : "ok"));
     zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await skeniraj(T.doorman, qr7(1));
-    assert(await pocakajPush("table_service", p0), "4 od 10: povzetek pusha v dnevniku");
+    p0 = stPush("ticket_received");
+    r = await prenesi(T.kupec2, "lastnik@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "4 od 10: povzetek pusha v dnevniku");
     const oz = (await pool.query("SELECT token FROM device_tokens WHERE invalid_at IS NOT NULL")).rows.map(x => x.token).sort();
     assert(JSON.stringify(oz) === JSON.stringify(GR.slice(0, 4).sort()), "4 od 10 neveljavnih (410 Unregistered): oznaceni natanko ti 4", oz.map(t => t.slice(0, 6)));
     assert(stAlarm() === 1 && /neveljavnih 4, zavrnjenih 4,/.test(zadnjiPovzetek()), "4 od 10: brez novega alarma, povzetek »neveljavnih 4, zavrnjenih 4«", zadnjiPovzetek());
-    // 3) pushStrezba v zanki: zeton, ki ga prva strezba oznaci kot neveljaven, druga ne dobi vec
-    const sk7 = (qr) => ({ client_scan_id: `cs-gr-${++n}`, qr, scanned_at: new Date(Date.now() - 60000).toISOString(), device_id: "telefon-push-gr" });
-    vedenje.set(GR[4], { status: 410, reason: "Unregistered" });   // veljaven v bazi, a ga APNs zavrne
-    zahteve.length = 0;
-    p0 = stPush("table_service");
-    r = await api("POST", "/business/tickets/scan-batch", T.doorman, { scans: [sk7(qr7(2)), sk7(qr7(3))] });
-    assert(r.status === 200 && r.body.results.every(x => x.result === "ok" && x.table_service_created === true), "scan-batch: 2 novi strezbi (T3, T4)", r.body.results);
-    assert(await pocakajPush("table_service", p0, 2), "zanka: 2 povzetka pusha v dnevniku");
-    assert(urejeniZahtevki(GR[4]).length === 1, "zanka: zeton, ki ga je 1. strezba oznacila kot neveljavnega (410), 2. strezba NE dobi vec (1 zahtevek)", urejeniZahtevki(GR[4]).length);
-    assert(zahteve.length === 6 + 5, "zanka: 1. strezba 6 naprav (GR4..GR9), 2. strezba 5", zahteve.length);
     // 3b) mesano: 6 x BadDeviceToken (napacno okolje) + 4 x 410 Unregistered: BadDeviceToken ostanejo, 410 se oznacijo; drugi ALARM v isti minuti se ne zapise
     await pool.query("UPDATE device_tokens SET invalid_at = NULL");
     GR.forEach((z, i) => vedenje.set(z, i < 6 ? BAD : NEREG));
     zahteve.length = 0;
-    p0 = stPush("table_service");
-    await nova(5);
-    assert(await pocakajPush("table_service", p0), "mesano 6+4: povzetek pusha v dnevniku");
+    p0 = stPush("ticket_received");
+    await prenesi(T.kupec, "lastnik@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "mesano 6+4: povzetek pusha v dnevniku");
     const oz2 = (await pool.query("SELECT token FROM device_tokens WHERE invalid_at IS NOT NULL")).rows.map(x => x.token).sort();
     assert(zahteve.length === 10 && JSON.stringify(oz2) === JSON.stringify(GR.slice(6).sort()), "mesano 6 BadDeviceToken + 4 x 410: oznaceni SAMO 410 (GR6..GR9), BadDeviceToken ne", oz2.map(t => t.slice(0, 6)));
     assert(stAlarm() === 1 && /neveljavnih 4, zavrnjenih 10,/.test(zadnjiPovzetek()), "ALARM najvec 1/min (se vedno 1 vrstica), povzetek »neveljavnih 4, zavrnjenih 10«", [stAlarm(), zadnjiPovzetek()]);
@@ -608,19 +566,16 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     await pool.query("UPDATE device_tokens SET invalid_at = NULL");
     GR.forEach((z) => vedenje.set(z, NEREG));
     zahteve.length = 0;
-    p0 = stPush("table_service");
-    await nova(6);
-    assert(await pocakajPush("table_service", p0), "10 x 410: povzetek pusha v dnevniku");
+    p0 = stPush("ticket_received");
+    await prenesi(T.kupec2, "lastnik@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "10 x 410: povzetek pusha v dnevniku");
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 10 && stAlarm() === 1, "10 od 10 z 410 Unregistered: vsi oznaceni (410 se oznaci vedno), brez novega alarma", stAlarm());
     // 4) DeviceTokenNotForTopic je napaka nastavitve: noben zeton ni oznacen (ze preverjeno zgoraj za N3-topic); tu se mnozicno
     await pool.query("DELETE FROM device_tokens"); GR.forEach((z) => vedenje.set(z, { status: 400, reason: "DeviceTokenNotForTopic" }));
     for (const z of GR.slice(0, 3)) await api("POST", "/me/devices", T.lastnik, { token: z });
-    p0 = stPush("table_service");
-    // (potrebujemo se eno strezbo: nov nakup na E7)
-    const x8 = await api("POST", `/events/${E7}/tables/${M[4]}/orders`, T.kupec, { package_id: P1 });
-    const qr8 = (await api("GET", "/me/tickets", T.kupec)).body.find(t => t.order_id === x8.body.order.id && t.is_vip).qr;
-    await skeniraj(T.doorman, qr8);
-    assert(await pocakajPush("table_service", p0), "DeviceTokenNotForTopic: povzetek pusha v dnevniku");
+    p0 = stPush("ticket_received");
+    await prenesi(T.kupec, "lastnik@outly.si");
+    assert(await pocakajPush("ticket_received", p0), "DeviceTokenNotForTopic: povzetek pusha v dnevniku");
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE invalid_at IS NOT NULL")).rows[0].n === 0, "DeviceTokenNotForTopic (topic ne ustreza): zetoni NISO oznaceni kot neveljavni");
     // obnova stanja za naslednje sklope
     await pool.query("DELETE FROM device_tokens");
@@ -643,8 +598,8 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     assert(obNav.status === 201, "(e) nakup navadne vstopnice");
     zahteve.length = 0;
     r = await apiB("POST", "/business/tickets/scan", T.doorman, { qr: vsi5.find(t => t.is_vip).qr });
-    assert(r.status === 200 && r.body.result === "ok" && r.body.table_service_created === true, "(e) sken VIP vstopnice brez pusha: 200, strezba nastane", r.body);
-    assert((await pool.query("SELECT COUNT(*)::int AS n FROM table_service WHERE order_id=$1", [nakup5.body.order.id])).rows[0].n === 1, "(e) strezba (seznam natakarja) je v bazi");
+    assert(r.status === 200 && r.body.result === "ok" && r.body.table_service_created === false, "(e) sken VIP vstopnice brez pusha: 200, strezba ne nastane", r.body);
+    assert((await pool.query("SELECT COUNT(*)::int AS n FROM table_service WHERE order_id=$1", [nakup5.body.order.id])).rows[0].n === 0, "(e) strezba ne nastane");
     const nav5 = (await apiB("GET", "/me/tickets", T.kupec)).body.find(t => t.event_id === E5 && !t.is_vip);
     r = await apiB("POST", `/tickets/${nav5.id}/transfer`, T.kupec, { email: "prejemnik@outly.si" });
     assert(r.status === 200, "(e) prenos vstopnice brez pusha: 200", r.body);
@@ -666,7 +621,7 @@ const urejeniZahtevki = (zeton) => zahteve.filter(z => z.zeton === zeton);
     const dnevnik = srv.log + brez.log;
     assert(!dnevnik.includes(APNS_P8_B64) && !dnevnik.includes("BEGIN PRIVATE KEY") && !dnevnik.includes(auth.slice(7)) && !dnevnik.includes(js), "dnevnik NE vsebuje kljuca ne JWT");
     assert(![...imeZetona.keys()].some(z => dnevnik.includes(z)), "dnevnik NE vsebuje nobenega zetona naprave");
-    assert(/\[push\] table_service: /.test(srv.log), "dnevnik ima povzetek pusha (stevila, brez zetonov)");
+    assert(/\[push\] ticket_received: /.test(srv.log), "dnevnik ima povzetek pusha (stevila, brez zetonov)");
     // kaskada: izbris uporabnika (kot DELETE /me) pobrise njegove naprave
     await api("POST", "/me/devices", T.nesledilec, { token: zet("kaskada") });
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM device_tokens WHERE user_id=$1", [U.nesledilec])).rows[0].n === 2, "nesledilec ima 2 napravi");
