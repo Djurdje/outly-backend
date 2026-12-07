@@ -40,8 +40,19 @@ z neveljavnim naslovom -> `"invalid"`, odvzeta funkcija -> 401 `42501`). Postope
 
 ## Splet (Cloudflare Pages, ~1 min, CDN do 10 min)
 
-Nadzor produkcije (zgoraj) preveri `outly.si` in `/terms`. Za spremenjene strani `/app`: nova razlicica se ne vidi iz
-seje; v porocilo napisi, kaj naj Martin odpre na telefonu. Ce je kaj narobe: takoj revert PR + merge.
+Nadzor produkcije (zgoraj) preveri `outly.si` in `/terms`. **Koda 200 ne dokaze nove razlicice:** brez `404.html` Cloudflare
+za neznano pot vrne korenski `index.html` (200, `text/html`), CDN pa do ~10 min streze staro. Ce je izhod (izmeri zgoraj),
+preveri **vsebino** spremenjene datoteke:
+
+```bash
+# niz, ki ga je PR dodal (ime funkcije, besedilo, RAZLICICA v sw.js) + vrsta vsebine
+curl -sS -m 20 -D - "https://outly.si/webapp/js/<datoteka>.js?x=$RANDOM" -o "$SCRATCH/f" | grep -i '^content-type'
+grep -c '<niz iz PR-ja>' "$SCRATCH/f"     # 0 = se stara ali napacna pot; ponovi cez 30-60 s
+```
+Slike/JS: `content-type` mora biti `image/*` oz. `javascript`, ne `text/html`. Za `/app` po potrebi se ziv Chromium
+(skill `headless-preverjanje-strani`, samo branje). Brez izhoda: v porocilo napisi, kaj naj Martin odpre na telefonu.
+Vir: `docs/INCIDENTI.md` 6. 11. (slike `content_type`), 14. 11. (curl `oauth.js`), `outly-hq/docs/UCENJE.md` 4. 12.
+Ce je kaj narobe: takoj revert PR + merge.
 
 ## iOS (TestFlight, ~8-10 min)
 
