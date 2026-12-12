@@ -94,8 +94,8 @@ function slike(v, cloudName) {
     const r = preveriUrl(x, "images");
     if (r.napaka || !r.vrednost) throw neveljavno("images");
     const u = new URL(r.vrednost);
-    // Normaliziran u.href: brez vrat (`:8443`), brez kodiranih poševnic (%2f, %5c) in obratnih poševnic v poti (izmik iz mape oblaka); pot po razclenitvi (`..` je ze razresen) mora se vedno zaceti z nasim oblakom.
-    if (u.protocol !== "https:" || u.hostname !== "res.cloudinary.com" || u.port !== "" || !u.pathname.startsWith(`/${cloudName}/`) || /%2f|%5c|\\/i.test(u.pathname) || u.href.length > MEJE.dolzinaUrl) throw neveljavno("images", "images must be Cloudinary URLs from this account.");
+    // Normaliziran u.href: brez vrat (`:8443`), brez kodiranih poševnic (%2f, %5c) in obratnih poševnic v poti (izmik iz mape oblaka); samo /image/upload/ (ne /image/fetch/ ali /image/list: tuja vsebina prek nasega racuna); pot po razclenitvi (`..` je ze razresen) mora se vedno zaceti z nasim oblakom.
+    if (u.protocol !== "https:" || u.hostname !== "res.cloudinary.com" || u.port !== "" || !u.pathname.startsWith(`/${cloudName}/image/upload/`) || /%2f|%5c|\\/i.test(u.pathname) || u.href.length > MEJE.dolzinaUrl) throw neveljavno("images", "images must be Cloudinary URLs from this account.");
     return u.href;
   });
 }
@@ -175,8 +175,11 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
   }
   // Ali sme biti uporabnik dodeljen v razdelek: SAMO z vrstico dostopa tega razdelka (tudi admin; doda se v panelu). Vsi ostali (neobstojec uporabnik, admin brez vrstice,
   // uporabnik brez dostopa) dobijo enak odgovor, da clan z ugibanjem ID-jev ne odkrije adminov ali drugih uporabnikov.
+  // FOR KEY SHARE (L1): vrstica dostopa ostane zaklenjena do konca transakcije dodelitve, zato DELETE /me (ki dostop izbrise PRVI, nato popravi naloge in meta) caka, da se dodelitev
+  // potrdi, in jo potem ocisti; brez zaklepa bi dodelitev izbrisanemu ID-ju lahko ostala. VEDNO s transakcijskim odjemalcem `c`. Vrstni red zaklepov mora biti povsod enak
+  // (dostop -> naloga), sicer nastane zastoj: PATCH zato zaklene vrstico dostopa PRED vrstico naloge (glej `dodeljenMozen` v PATCH), DELETE /me pa brise dostop pred posodobitvijo nalog.
   async function mozenDodeljeni(c, uporabnik, razdelekId) {
-    const r = await c.query("SELECT 1 FROM workspace_access a WHERE a.section_id = $1 AND a.user_id = $2", [razdelekId, uporabnik]);
+    const r = await c.query("SELECT 1 FROM workspace_access a WHERE a.section_id = $1 AND a.user_id = $2 FOR KEY SHARE", [razdelekId, uporabnik]);
     return r.rows.length === 1;
   }
   async function nalogaIzBaze(c, nalogaId, dodatniStolpci = "") {
@@ -321,6 +324,12 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     if (id === null) throw nenajdeno();
     const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
     const out = await vTransakciji(true, async (c) => {
+      // L1: zaklep vrstice dostopa novega dodeljenega PRED zaklepom naloge (isti vrstni red kot DELETE /me: dostop, nato naloga). Razdelek naloge se ne spreminja.
+      let dodeljenMozen = null;
+      if (typeof b.assignee_user_id === "number" && Number.isInteger(b.assignee_user_id) && b.assignee_user_id >= 1 && b.assignee_user_id <= PG_INT_MAX) {
+        const pr = await c.query("SELECT section_id FROM workspace_tasks WHERE id = $1 AND deleted_at IS NULL", [id]);
+        if (pr.rows[0]) dodeljenMozen = await mozenDodeljeni(c, b.assignee_user_id, pr.rows[0].section_id);
+      }
       const d = await nalogaZDostopom(c, req, id, true);
       if (!d) throw nenajdeno();
       const star = d.naloga;
@@ -337,7 +346,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       if (b.assignee_user_id !== undefined) {
         novDodeljen = b.assignee_user_id === null ? null : uporabnikId(b.assignee_user_id, "assignee_user_id");
         if (novDodeljen !== star.assignee_user_id) {
-          if (novDodeljen !== null && !(await mozenDodeljeni(c, novDodeljen, star.section_id))) throw new NapakaPoti(400, { error: "assignee_no_access", field: "assignee_user_id", message: "The assignee has no access to this section." });
+          if (novDodeljen !== null && dodeljenMozen !== true) throw new NapakaPoti(400, { error: "assignee_no_access", field: "assignee_user_id", message: "The assignee has no access to this section." });
           spremembe.assignee_user_id = novDodeljen;
         }
       }

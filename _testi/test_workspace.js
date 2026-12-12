@@ -285,6 +285,7 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
       ["..%2F v poti (velike crke)", "images", [`https://res.cloudinary.com/${OBLAK}/image/..%2Fa.jpg`]], ["%5C v poti", "images", [`https://res.cloudinary.com/${OBLAK}/image%5Cupload/a.jpg`]],
       ["%5c v poti", "images", [`https://res.cloudinary.com/${OBLAK}/image%5cupload/a.jpg`]], ["izmik iz mape oblaka (..)", "images", [`https://res.cloudinary.com/${OBLAK}/../drugi/a.jpg`]],
       ["obratna poševnica", "images", [`https://res.cloudinary.com/${OBLAK}/image\\upload/a.jpg`]],
+      ["image/fetch tuje vsebine", "images", [`https://res.cloudinary.com/${OBLAK}/image/fetch/https://evil.example/x.png`]], ["video/upload", "images", [`https://res.cloudinary.com/${OBLAK}/video/upload/a.mp4`]],
       ["tuj oblak", "images", [`https://res.cloudinary.com/drugi/image/upload/a.jpg`]], ["tuja domena", "images", ["https://evil.si/res.cloudinary.com/outlytest/a.jpg"]],
       ["oblak kot poddomena", "images", [`https://res.cloudinary.com.evil.si/${OBLAK}/a.jpg`]], ["http slika", "images", [`http://res.cloudinary.com/${OBLAK}/a.jpg`]],
       ["5 slik", "images", [1, 2, 3, 4, 5].map((i) => `https://res.cloudinary.com/${OBLAK}/image/upload/${i}.jpg`)], ["slika javascript", "images", ["javascript:alert(1)"]],
