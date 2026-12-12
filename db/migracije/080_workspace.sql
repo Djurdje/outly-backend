@@ -9,10 +9,10 @@
 --   workspace_posts     objave pod nalogo: comment | submission | note (samo vodja) | status (sistemska)
 -- BREZ TUJEGA KLJUCA NA users (kot DECISIONS 2026-10-23 (3): admin_dejanja.admin_user_id, promo_kode.created_by): REFERENCES users bi vzel SHARE ROW EXCLUSIVE na `users`,
 -- kamor pise vsaka prijava. Zato user_id / assignee_user_id / created_by / added_by NISO tuji kljuci; DELETE /me jih ob izbrisu racuna ocisti v ISTI transakciji
--- (dostop se pobrise, dodelitev in avtorstvo postanejo NULL = »izbrisan uporabnik«; besedilo objave ostane, osebni podatek je samo povezava na racun).
+-- (dostop se pobrise, dodelitev, avtorstvo, added_by in ID-ja v meta sistemskih objav postanejo NULL = »izbrisan uporabnik«; imena v bazi ni (meta hrani samo ID-je, ime se bere iz users); besedilo objave ostane).
 -- Tuji kljuci znotraj workspace_* (section_id, task_id) so pokriti z indeksi z vodilnim stolpcem kljuca (I65): PK (section_id, user_id), (section_id, status), (task_id, id).
 -- Dodatni indeksi: workspace_access (user_id) za GET /me in GET /workspace (EXISTS po indeksu), workspace_tasks (assignee_user_id) delni (NOT NULL) za »moje naloge« in ciscenje ob izbrisu racuna,
--- (created_by) in workspace_posts (user_id) za ciscenje ob izbrisu racuna.
+-- (created_by), workspace_access (added_by), workspace_posts (user_id) in izraza meta->>'from_user_id' / 'to_user_id' (kind = 'status') za ciscenje ob izbrisu racuna.
 -- POT NAZAJ: tabele so nove in neodvisne; revert kode ali Render Rollback jih pusti pri miru (nihce jih ne bere). Brez podatkov v produkciji do prve rabe.
 -- lock_timeout 800 ms kot 068-077 (migrate.js ob izteku ponovi).
 
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS workspace_access (
     PRIMARY KEY (section_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS workspace_access_user_idx ON workspace_access (user_id);
+CREATE INDEX IF NOT EXISTS workspace_access_added_by_idx ON workspace_access (added_by) WHERE added_by IS NOT NULL;   -- DELETE /me: added_by izbrisanega -> NULL
 
 CREATE TABLE IF NOT EXISTS workspace_tasks (
     id               SERIAL      PRIMARY KEY,
@@ -72,6 +73,9 @@ CREATE TABLE IF NOT EXISTS workspace_posts (
 );
 CREATE INDEX IF NOT EXISTS workspace_posts_task_idx ON workspace_posts (task_id, id);
 CREATE INDEX IF NOT EXISTS workspace_posts_user_idx ON workspace_posts (user_id) WHERE user_id IS NOT NULL;
+-- sistemske objave dodelitve hranijo ID-ja v meta (from_user_id, to_user_id; imena se berejo iz users): DELETE /me ju nastavi na null
+CREATE INDEX IF NOT EXISTS workspace_posts_meta_from_idx ON workspace_posts ((meta->>'from_user_id')) WHERE kind = 'status';
+CREATE INDEX IF NOT EXISTS workspace_posts_meta_to_idx ON workspace_posts ((meta->>'to_user_id')) WHERE kind = 'status';
 
 COMMENT ON TABLE workspace_sections IS 'Delovni prostor ekipe (080, I75): razdelki; arhiviranje namesto brisanja.';
 COMMENT ON TABLE workspace_access IS 'Delovni prostor (080, I75): dostop do razdelka; user_id NI tuj kljuc (DELETE /me ga pobrise). Admin vidi vse brez vrstice.';

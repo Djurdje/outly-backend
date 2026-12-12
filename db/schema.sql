@@ -15,7 +15,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict JdoyqfPxqOBd4MbdcTwWcHcTSC9EaZHYWvDSPnMzkvwdf9aIcCZCW2ZUdtWMuWU
+\restrict KikLqoLwvWMaoHdVJDKrqkLxYE9FKfZAEHnPwuemDMjLrOa0MQeYpSxotmllyQB
 
 -- Dumped from database version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
 -- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
@@ -4246,10 +4246,31 @@ CREATE INDEX vracila_pozornost_idx ON public.vracila USING btree (stanje, id) WH
 
 
 --
+-- Name: workspace_access_added_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_access_added_by_idx ON public.workspace_access USING btree (added_by) WHERE (added_by IS NOT NULL);
+
+
+--
 -- Name: workspace_access_user_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX workspace_access_user_idx ON public.workspace_access USING btree (user_id);
+
+
+--
+-- Name: workspace_posts_meta_from_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_posts_meta_from_idx ON public.workspace_posts USING btree (((meta ->> 'from_user_id'::text))) WHERE (kind = 'status'::text);
+
+
+--
+-- Name: workspace_posts_meta_to_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_posts_meta_to_idx ON public.workspace_posts USING btree (((meta ->> 'to_user_id'::text))) WHERE (kind = 'status'::text);
 
 
 --
@@ -5005,5 +5026,5 @@ ALTER TABLE ONLY public.workspace_tasks
 -- PostgreSQL database dump complete
 --
 
-\unrestrict JdoyqfPxqOBd4MbdcTwWcHcTSC9EaZHYWvDSPnMzkvwdf9aIcCZCW2ZUdtWMuWU
+\unrestrict KikLqoLwvWMaoHdVJDKrqkLxYE9FKfZAEHnPwuemDMjLrOa0MQeYpSxotmllyQB
 

@@ -59,11 +59,15 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
 
   try {
     const T = {};
-    const imena = ["admin", "luka", "ana", "bor", "cene", "tujec", "omejen", "brisan"];
+    const imena = ["admin", "luka", "ana", "bor", "cene", "tujec", "omejen", "brisan", "poslovni", "vratar", "zalozba"];
     imena.forEach((k, i) => { T[k] = zeton(`${k}@outly.si`, uuid(i + 1)); });
     const ID = {};
     for (const k of imena) { const r = await api("GET", "/me", T[k]); assert(r.status === 200 && r.body.workspace_access === false, `GET /me ${k}: workspace_access false`, r.body); ID[k] = r.body.id; }
     await pool.query("UPDATE users SET role='admin' WHERE email='admin@outly.si'");
+    await pool.query("UPDATE users SET role='business' WHERE email='poslovni@outly.si'");
+    await pool.query("UPDATE users SET role='backup' WHERE email='zalozba@outly.si'");
+    await pool.query("INSERT INTO clubs (owner_user_id, name, city) VALUES ($1, 'Test klub', 'Ljubljana')", [ID.poslovni]);
+    await pool.query("INSERT INTO club_members (club_id, user_id, role) VALUES ((SELECT id FROM clubs WHERE owner_user_id=$1), $2, 'doorman')", [ID.poslovni, ID.vratar]);
     const Z = (k) => T[k];
 
     console.log("\n# 1. Brez zetona: 401 na vseh /workspace*");
@@ -193,13 +197,16 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
     r = await api("POST", `/workspace/sections/${IT}/tasks`, Z("ana"), { title: "Naloga za Bora", assignee_user_id: ID.bor, due_date: "2026-12-31", status: "doing", body: "Vec\nvrstic" });
     assert(r.status === 201 && r.body.task.assignee.user_id === ID.bor && r.body.task.assignee.username === "bor" && r.body.task.due_date === "2026-12-31" && r.body.task.status === "doing", "naloga z dodelitvijo, rokom in statusom", r.body);
     const N2 = r.body.task.id;
-    r = await api("POST", `/workspace/sections/${IT}/tasks`, Z("ana"), { title: "Za admina", assignee_user_id: ID.admin });
-    assert(r.status === 201 && r.body.task.assignee.user_id === ID.admin, "dodelitev adminu brez vrstice dostopa je dovoljena");
+    const odzivNeznan = await api("POST", `/workspace/sections/${IT}/tasks`, Z("ana"), { title: "x", assignee_user_id: 99999 });
+    r = await api("POST", `/workspace/sections/${IT}/tasks`, Z("ana"), { title: "x", assignee_user_id: ID.admin });
+    assert(r.status === 400 && r.body.error === "assignee_no_access" && JSON.stringify(r.body) === JSON.stringify(odzivNeznan.body), "dodelitev adminu brez vrstice dostopa: enak 400 assignee_no_access kot za neobstojec ID (N1)", [r.body, odzivNeznan.body]);
+    r = await api("POST", `/workspace/sections/${IT}/tasks`, Z("ana"), { title: "Za Luko", assignee_user_id: ID.luka });
+    assert(r.status === 201 && r.body.task.assignee.user_id === ID.luka, "dodelitev uporabniku z vrstico dostopa");
     const N3 = r.body.task.id;
     r = await api("GET", "/workspace/mine", Z("bor"));
     assert(r.status === 200 && r.body.tasks.length === 1 && r.body.tasks[0].id === N2 && r.body.tasks[0].section_name === "IT" && r.body.tasks[0].section_id === IT, "GET /workspace/mine (bor)", r.body);
-    r = await api("GET", "/workspace/mine", Z("admin"));
-    assert(r.body.tasks.length === 1 && r.body.tasks[0].id === N3, "GET /workspace/mine (admin)");
+    r = await api("GET", "/workspace/mine", Z("luka"));
+    assert(r.body.tasks.length === 1 && r.body.tasks[0].id === N3, "GET /workspace/mine (luka)");
     // sistemske objave
     r = await api("PATCH", `/workspace/tasks/${N1}`, Z("bor"), { status: "doing" });
     assert(r.status === 200 && r.body.task.status === "doing", "bor (clan) spremeni status tuje naloge", r.body);
@@ -220,6 +227,10 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
     assert(r.status === 400 && r.body.field === "status", "neveljaven status: 400", r.body);
     r = await api("PATCH", `/workspace/tasks/${N1}`, Z("bor"), { assignee_user_id: ID.tujec });
     assert(r.status === 400 && r.body.error === "assignee_no_access", "PATCH dodelitev brez dostopa: 400");
+    r = await api("PATCH", `/workspace/tasks/${N1}`, Z("bor"), { assignee_user_id: ID.admin });
+    assert(r.status === 400 && r.body.error === "assignee_no_access", "PATCH dodelitev adminu brez vrstice: 400 assignee_no_access (N1)", r.body);
+    r = await api("PATCH", `/workspace/tasks/${N1}`, Z("bor"), { assignee_user_id: 1 });
+    assert(r.status === 400 && r.body.error === "assignee_no_access", "PATCH dodelitev ugibanemu ID-ju: enak 400 (N1)", r.body);
     r = await api("PATCH", `/workspace/tasks/${N1}`, Z("bor"), { assignee_user_id: null });
     assert(r.status === 200 && r.body.task.assignee === null, "assignee null = nihce");
     // urejanje tuje naloge
@@ -270,6 +281,10 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
       ["javascript:", "links", ["javascript:alert(1)"]], ["data:", "links", ["data:text/html,<b>x</b>"]], ["ftp:", "links", ["ftp://x.si/a"]], ["brez sheme", "links", ["example.com"]],
       ["uporabnik@gostitelj", "links", ["https://dobro.si@zlobno.si/"]], ["6 povezav", "links", ["https://a.si", "https://b.si", "https://c.si", "https://d.si", "https://e.si", "https://f.si"]],
       ["povezava 501 znakov", "links", ["https://a.si/" + "a".repeat(490)]], ["povezava ni niz", "links", [5]], ["links ni seznam", "links", "https://a.si"],
+      ["vrata :8443", "images", [`https://res.cloudinary.com:8443/${OBLAK}/image/upload/a.jpg`]], ["..%2f v poti", "images", [`https://res.cloudinary.com/${OBLAK}/..%2fdrugi/a.jpg`]],
+      ["..%2F v poti (velike crke)", "images", [`https://res.cloudinary.com/${OBLAK}/image/..%2Fa.jpg`]], ["%5C v poti", "images", [`https://res.cloudinary.com/${OBLAK}/image%5Cupload/a.jpg`]],
+      ["%5c v poti", "images", [`https://res.cloudinary.com/${OBLAK}/image%5cupload/a.jpg`]], ["izmik iz mape oblaka (..)", "images", [`https://res.cloudinary.com/${OBLAK}/../drugi/a.jpg`]],
+      ["obratna poševnica", "images", [`https://res.cloudinary.com/${OBLAK}/image\\upload/a.jpg`]],
       ["tuj oblak", "images", [`https://res.cloudinary.com/drugi/image/upload/a.jpg`]], ["tuja domena", "images", ["https://evil.si/res.cloudinary.com/outlytest/a.jpg"]],
       ["oblak kot poddomena", "images", [`https://res.cloudinary.com.evil.si/${OBLAK}/a.jpg`]], ["http slika", "images", [`http://res.cloudinary.com/${OBLAK}/a.jpg`]],
       ["5 slik", "images", [1, 2, 3, 4, 5].map((i) => `https://res.cloudinary.com/${OBLAK}/image/upload/${i}.jpg`)], ["slika javascript", "images", ["javascript:alert(1)"]],
@@ -277,6 +292,8 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
       r = await objavi("bor", { kind: "comment", body: "x", [polje]: vr });
       assert(r.status === 400 && r.body.error === "invalid_input" && r.body.field === polje, `${ime}: 400 invalid_input field ${polje}`, [r.status, r.body]);
     }
+    r = await objavi("bor", { kind: "comment", body: "norm", links: ["HTTPS://EXAMPLE.com:443/a/../b?x=1"], images: [`https://RES.cloudinary.com/${OBLAK}/image/upload/x/../n.jpg`] });
+    assert(r.status === 201 && r.body.post.links[0] === "https://example.com/b?x=1" && r.body.post.images[0] === `https://res.cloudinary.com/${OBLAK}/image/upload/n.jpg`, "povezave in slike se shranijo normalizirano (new URL().href) (N2)", r.body);
     r = await objavi("bor", { kind: "comment", links: ["https://a.si", "https://b.si", "https://c.si", "https://d.si", "https://e.si"] });
     assert(r.status === 201 && r.body.post.links.length === 5 && r.body.post.body === "", "samo 5 povezav (brez besedila): 201");
     r = await objavi("bor", { kind: "comment", images: [1, 2, 3, 4].map((i) => `https://res.cloudinary.com/${OBLAK}/image/upload/${i}.jpg`) });
@@ -400,7 +417,14 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
     const NB = r.body.task.id;
     r = await api("POST", `/workspace/tasks/${N1}/posts`, Z("brisan"), { kind: "comment", body: "Komentar izbrisanega" });
     assert(r.status === 201, "brisan objavi komentar");
-    await api("PATCH", `/workspace/tasks/${N1}`, Z("ana"), { assignee_user_id: ID.brisan });
+    await api("PATCH", `/workspace/tasks/${N1}`, Z("ana"), { assignee_user_id: ID.brisan });   // to = brisan
+    await api("PATCH", `/workspace/tasks/${N1}`, Z("ana"), { assignee_user_id: ID.ana });       // from = brisan
+    await api("PATCH", `/workspace/tasks/${N1}`, Z("ana"), { assignee_user_id: ID.brisan });   // to = brisan (od ane)
+    r = await api("GET", `/workspace/tasks/${N1}`, Z("ana"));
+    const pred = r.body.posts.filter((p) => p.meta && p.meta.field === "assignee" && (p.meta.to === "brisan" || p.meta.from === "brisan"));
+    assert(pred.length === 3 && pred.every((p) => typeof p.meta.from_user_id !== "undefined"), "pred izbrisom: 3 objave dodelitve z imenom brisan (ime se izracuna ob branju)", pred.map((p) => p.meta));
+    assert((await pool.query("SELECT count(*)::int AS n FROM workspace_posts WHERE meta::text LIKE '%\"brisan\"%' OR meta ? 'from' AND meta->>'field' = 'assignee'")).rows[0].n === 0, "v bazi (meta) ni imena, samo ID-ji");
+    await pool.query("UPDATE workspace_access SET added_by = $1 WHERE user_id = $2 AND section_id = $3", [ID.brisan, ID.bor, IT]);
     r = await api("DELETE", "/me", Z("brisan"), { password: "x" });
     assert(r.status === 200 || r.status === 204, "DELETE /me uspe", r.body);
     assert((await pool.query("SELECT count(*)::int AS n FROM users WHERE id=$1", [ID.brisan])).rows[0].n === 0, "uporabnik izbrisan");
@@ -409,11 +433,43 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
     assert(nt.assignee_user_id === null && nt.created_by === null, "naloga: assignee in created_by NULL", nt);
     assert((await pool.query("SELECT count(*)::int AS n FROM workspace_posts WHERE user_id=$1", [ID.brisan])).rows[0].n === 0, "objave: user_id ni vec povezan");
     assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE assignee_user_id=$1 OR created_by=$1", [ID.brisan])).rows[0].n === 0, "nobena naloga ne kaze na izbrisanega");
+    {
+      // S1: v nobeni workspace tabeli ni uporabniskega imena ali ID-ja izbrisanega (vkljucno z meta in added_by)
+      let vse = "";
+      for (const t of ["workspace_sections", "workspace_access", "workspace_tasks", "workspace_posts"]) vse += JSON.stringify((await pool.query(`SELECT * FROM ${t}`)).rows);
+      assert(!vse.includes('"brisan"') && !vse.includes("brisan@"), "workspace tabele: uporabniskega imena izbrisanega ni nikjer");
+      const idZ = ID.brisan;
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_access WHERE added_by = $1 OR user_id = $1", [idZ])).rows[0].n === 0, "workspace_access: added_by in user_id izbrisanega ni vec");
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_posts WHERE user_id = $1 OR meta->>'from_user_id' = $1::text OR meta->>'to_user_id' = $1::text", [idZ])).rows[0].n === 0, "workspace_posts: ID izbrisanega ni ne v user_id ne v meta");
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_posts WHERE kind = 'status' AND meta->>'field' = 'assignee' AND (meta ? 'from' OR meta ? 'to')")).rows[0].n === 0, "workspace_posts: meta dodelitve nima imen (samo ID-ja)");
+    }
     r = await api("GET", `/workspace/tasks/${N1}`, Z("ana"));
+    const po = r.body.posts.filter((p) => p.meta && p.meta.field === "assignee");
+    const zadnja = po[po.length - 1], srednja = po[po.length - 2];
+    assert(zadnja.meta.to === null && zadnja.meta.to_user_id === null && zadnja.meta.from === "ana" && srednja.meta.from === null && srednja.meta.from_user_id === null && srednja.meta.to === "ana", "GET naloge po izbrisu: to/from izbrisanega = null (oblika { field, from, to, from_user_id, to_user_id } ostane)", po.map((p) => p.meta));
     const tuj = r.body.posts.find((p) => p.body === "Komentar izbrisanega");
     assert(r.status === 200 && tuj && tuj.author.user_id === null && tuj.author.username === "" && r.body.task.assignee === null, "GET naloga po izbrisu: avtor user_id null, assignee null", tuj);
     r = await api("GET", `/workspace/sections/${IT}`, Z("ana"));
     assert(r.status === 200 && r.body.tasks.find((t) => t.id === NB).created_by.user_id === null, "seznam: created_by brez uporabnika");
+
+    console.log("\n# 12b. Druge vloge in zetoni: brez dostopa (N3)");
+    for (const k of ["poslovni", "vratar"]) {
+      r = await api("GET", "/workspace", Z(k));
+      assert(r.status === 200 && r.body.sections.length === 0, `${k}: GET /workspace prazen seznam`, r.body);
+      assert((await api("GET", `/workspace/sections/${IT}`, Z(k))).status === 404, `${k}: razdelek 404`);
+      assert((await api("GET", `/workspace/tasks/${N1}`, Z(k))).status === 404, `${k}: naloga 404`);
+      assert((await api("POST", `/workspace/sections/${IT}/tasks`, Z(k), { title: "x" })).status === 404, `${k}: ustvarjanje naloge 404`);
+      assert((await api("GET", "/admin/api/workspace/sections", Z(k))).status === 403, `${k}: admin API 403`);
+      assert((await api("PUT", `/admin/api/workspace/sections/${IT}/access`, Z(k), { user_id: ID[k], level: "lead" })).status === 403, `${k}: PUT access 403`);
+      assert((await me(k)).workspace_access === false, `${k}: /me workspace_access false`);
+    }
+    assert((await pool.query("SELECT role FROM users WHERE email='vratar@outly.si'")).rows[0].role === "user" && (await pool.query("SELECT count(*)::int AS n FROM club_members WHERE user_id=$1 AND role='doorman'", [ID.vratar])).rows[0].n === 1, "vratar je res doorman kluba (users.role user)");
+    for (const [m, p] of [["GET", "/workspace"], ["GET", `/workspace/sections/${IT}`], ["GET", `/workspace/tasks/${N1}`], ["POST", `/workspace/sections/${IT}/tasks`], ["GET", "/admin/api/workspace/sections"], ["PUT", `/admin/api/workspace/sections/${IT}/access`]]) {
+      r = await api(m, p, Z("zalozba"), m === "GET" ? undefined : { title: "x" });
+      assert(r.status === 403, `backup: ${m} ${p} 403`, r.status);
+      r = await api(m, p, "outly_agent_" + "a".repeat(40), m === "GET" ? undefined : { title: "x" });
+      assert(r.status === 403, `zeton agenta: ${m} ${p} 403`, r.status);
+    }
 
     console.log("\n# 13. Zanesljivost: brez skenPool, indeksi");
     const izvor = fs.readFileSync(path.join(KOREN, "workspace.js"), "utf8");

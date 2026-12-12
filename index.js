@@ -1739,6 +1739,10 @@ app.delete("/me", requireAuth, omeji({ kljuc: "delete", najvec: 5, oknoSekund: 3
       await odjemalec.query("UPDATE workspace_tasks SET assignee_user_id = NULL WHERE assignee_user_id = $1", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_tasks SET created_by = NULL WHERE created_by = $1", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_posts SET user_id = NULL WHERE user_id = $1", [req.user.userId]);
+      // S1: sistemske objave dodelitve hranijo ID-ja (meta.from_user_id / to_user_id) drugih objav; izbrisani ID postane null (ime se bere iz `users`, zato ga ni v bazi). added_by: kdo je dodal dostop.
+      await odjemalec.query("UPDATE workspace_posts SET meta = jsonb_set(meta, '{from_user_id}', 'null'::jsonb) WHERE kind = 'status' AND meta->>'from_user_id' = $1::text", [String(req.user.userId)]);
+      await odjemalec.query("UPDATE workspace_posts SET meta = jsonb_set(meta, '{to_user_id}', 'null'::jsonb) WHERE kind = 'status' AND meta->>'to_user_id' = $1::text", [String(req.user.userId)]);
+      await odjemalec.query("UPDATE workspace_access SET added_by = NULL WHERE added_by = $1", [req.user.userId]);
 
       // 1c. #276 S4: cakajoca (neplacana) narocila se prekliceta, SAMO v tej transakciji. Brez tega bi anonimizacija (user_id -> NULL) pustila odprt Checkout:
       //     kupec bi ga lahko se placal, zakljuci() bi naredil vstopnice brez imetnika, brez potrdila, vracila bi ne bilo (denar bi sel klubu). Preklic sprozi

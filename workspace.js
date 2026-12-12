@@ -80,7 +80,9 @@ function povezave(v) {
     if (typeof x !== "string" || x.trim() === "" || x.length > MEJE.dolzinaUrl) throw neveljavno("links");
     const r = preveriUrl(x, "links");
     if (r.napaka || !r.vrednost) throw neveljavno("links");
-    return r.vrednost;
+    const norm = new URL(r.vrednost).href;   // shrani se normaliziran zapis (kot ga razbere brskalnik)
+    if (norm.length > MEJE.dolzinaUrl) throw neveljavno("links");
+    return norm;
   });
 }
 // Slike: samo URL-ji NASEGA Cloudinary oblaka (https://res.cloudinary.com/<oblak>/...), do 500 znakov, do 4. Brez oblaka v okolju ni veljavne slike.
@@ -92,8 +94,9 @@ function slike(v, cloudName) {
     const r = preveriUrl(x, "images");
     if (r.napaka || !r.vrednost) throw neveljavno("images");
     const u = new URL(r.vrednost);
-    if (u.protocol !== "https:" || u.hostname !== "res.cloudinary.com" || !u.pathname.startsWith(`/${cloudName}/`)) throw neveljavno("images", "images must be Cloudinary URLs from this account.");
-    return r.vrednost;
+    // Normaliziran u.href: brez vrat (`:8443`), brez kodiranih poševnic (%2f, %5c) in obratnih poševnic v poti (izmik iz mape oblaka); pot po razclenitvi (`..` je ze razresen) mora se vedno zaceti z nasim oblakom.
+    if (u.protocol !== "https:" || u.hostname !== "res.cloudinary.com" || u.port !== "" || !u.pathname.startsWith(`/${cloudName}/`) || /%2f|%5c|\\/i.test(u.pathname) || u.href.length > MEJE.dolzinaUrl) throw neveljavno("images", "images must be Cloudinary URLs from this account.");
+    return u.href;
   });
 }
 
@@ -170,11 +173,10 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     if (!razdelek) return null;
     return { naloga: t.rows[0], razdelek, vodja: razdelek.level === "lead", avtor: t.rows[0].created_by === req.user.userId };
   }
-  // Ali sme biti uporabnik dodeljen v razdelek: admin ali vrstica dostopa.
+  // Ali sme biti uporabnik dodeljen v razdelek: SAMO z vrstico dostopa tega razdelka (tudi admin; doda se v panelu). Vsi ostali (neobstojec uporabnik, admin brez vrstice,
+  // uporabnik brez dostopa) dobijo enak odgovor, da clan z ugibanjem ID-jev ne odkrije adminov ali drugih uporabnikov.
   async function mozenDodeljeni(c, uporabnik, razdelekId) {
-    const r = await c.query(
-      `SELECT 1 FROM users u WHERE u.id = $1
-          AND (u.role = 'admin' OR EXISTS (SELECT 1 FROM workspace_access a WHERE a.section_id = $2 AND a.user_id = u.id))`, [uporabnik, razdelekId]);
+    const r = await c.query("SELECT 1 FROM workspace_access a WHERE a.section_id = $1 AND a.user_id = $2", [razdelekId, uporabnik]);
     return r.rows.length === 1;
   }
   async function nalogaIzBaze(c, nalogaId, dodatniStolpci = "") {
@@ -290,10 +292,21 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
            FROM workspace_posts p LEFT JOIN users u ON u.id = p.user_id
            LEFT JOIN workspace_access a ON a.section_id = $2 AND a.user_id = p.user_id
           WHERE p.task_id = $1 AND p.deleted_at IS NULL ORDER BY p.id DESC LIMIT ${NAJVEC_OBJAV}`, [id, d.razdelek.id]);
+      // Imena v sistemskih objavah dodelitve se izracunajo ob branju (v meta sta samo ID-ja); neobstojec uporabnik -> null.
+      const idDodelitev = new Set();
+      for (const p of objave.rows) if (p.kind === "status" && p.meta && p.meta.field === "assignee") for (const k of ["from_user_id", "to_user_id"]) if (Number.isInteger(p.meta[k])) idDodelitev.add(p.meta[k]);
+      const imenaDodelitev = new Map();
+      if (idDodelitev.size) for (const u of (await c.query("SELECT id, username FROM users WHERE id = ANY($1::int[])", [[...idDodelitev]])).rows) imenaDodelitev.set(u.id, u.username);
+      const metaZaOdjemalca = (p) => {
+        if (p.kind !== "status" || !p.meta || p.meta.field !== "assignee") return p.meta;
+        const ime = (uid) => (Number.isInteger(uid) && imenaDodelitev.has(uid) ? imenaDodelitev.get(uid) : null);
+        const od = Number.isInteger(p.meta.from_user_id) ? p.meta.from_user_id : null, doo = Number.isInteger(p.meta.to_user_id) ? p.meta.to_user_id : null;
+        return { field: "assignee", from: ime(od), to: ime(doo), from_user_id: od, to_user_id: doo };
+      };
       return {
         task: nalogaJson(t, { section_id: d.razdelek.id, section_name: d.razdelek.name, body: d.naloga.body }),
         posts: objave.rows.reverse().map((p) => ({
-          id: p.id, kind: p.kind, body: p.body, links: p.links, images: p.images, meta: p.meta,
+          id: p.id, kind: p.kind, body: p.body, links: p.links, images: p.images, meta: metaZaOdjemalca(p),
           author: oseba(p.user_id, p.username), author_level: p.role === "admin" ? "lead" : (p.level || null), created_at: p.created_at,
         })),
         can: { edit: d.vodja || d.avtor, delete: d.vodja || d.avtor, note: d.vodja },
@@ -340,9 +353,8 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
         await c.query(`UPDATE workspace_tasks SET ${polja.join(", ")}, updated_at = NOW() WHERE id = $${vrednosti.length}`, vrednosti);
         if ("status" in spremembe) await dodajSistemskoObjavo(c, id, req.user.userId, { field: "status", from: star.status, to: spremembe.status });
         if ("assignee_user_id" in spremembe) {
-          const imena = await c.query("SELECT id, username FROM users WHERE id = ANY($1::int[])", [[star.assignee_user_id, spremembe.assignee_user_id].filter((x) => x !== null && x !== undefined)]);
-          const ime = (uid) => (uid === null || uid === undefined ? null : ((imena.rows.find((x) => x.id === uid) || {}).username || null));
-          await dodajSistemskoObjavo(c, id, req.user.userId, { field: "assignee", from: ime(star.assignee_user_id), to: ime(spremembe.assignee_user_id), from_user_id: star.assignee_user_id, to_user_id: spremembe.assignee_user_id });
+          // V bazo SAMO ID-ja (imena izracuna branje iz `users`): ime izbrisanega ali preimenovanega uporabnika ne ostane v meta (S1); DELETE /me ID-ja nastavi na NULL.
+          await dodajSistemskoObjavo(c, id, req.user.userId, { field: "assignee", from_user_id: star.assignee_user_id, to_user_id: spremembe.assignee_user_id });
         }
       }
       const t = await nalogaIzBaze(c, id);
