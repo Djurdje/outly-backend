@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Vir resnice so migracije v db/migracije/ (poganja jih db/migrate.js ob vsakem
 -- deployu). Ta datoteka je izvoz sheme (pg_dump --schema-only) iz baze, na
--- kateri so bile pognane vse migracije 000–077, in sluzi samo za branje:
+-- kateri so bile pognane vse migracije 000–080, in sluzi samo za branje:
 -- da je struktura vidna na enem mestu in da se baze ne da izgubiti.
 --
 -- Osvezi po vsaki novi migraciji:
@@ -15,7 +15,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict Filxoz9AEImHy4nLavJwjm4hCONV05YbzbyQVyLTANFy37Le5Tm4tmM9VkPwksT
+\restrict tva1TaskFthhZaHPfMZrRBV4oUUYTDsduC4af0ZvIe1FccaoTMBSR75tMgW7hU5
 
 -- Dumped from database version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
 -- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
@@ -2457,6 +2457,170 @@ COMMENT ON TABLE public.vracila_iz_stripa IS 'Vracila, narejena zunaj Outlyja (S
 
 
 --
+-- Name: workspace_access; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_access (
+    section_id integer NOT NULL,
+    user_id integer NOT NULL,
+    level text NOT NULL,
+    added_by integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workspace_access_level_check CHECK ((level = ANY (ARRAY['member'::text, 'lead'::text])))
+);
+
+
+--
+-- Name: TABLE workspace_access; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_access IS 'Delovni prostor (080, I75): dostop do razdelka; user_id NI tuj kljuc (DELETE /me ga pobrise). Admin vidi vse brez vrstice.';
+
+
+--
+-- Name: workspace_posts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_posts (
+    id integer NOT NULL,
+    task_id integer NOT NULL,
+    user_id integer,
+    kind text NOT NULL,
+    body text DEFAULT ''::text NOT NULL,
+    links jsonb DEFAULT '[]'::jsonb NOT NULL,
+    images jsonb DEFAULT '[]'::jsonb NOT NULL,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp with time zone,
+    CONSTRAINT workspace_posts_body_check CHECK ((char_length(body) <= 5000)),
+    CONSTRAINT workspace_posts_kind_check CHECK ((kind = ANY (ARRAY['comment'::text, 'submission'::text, 'note'::text, 'status'::text])))
+);
+
+
+--
+-- Name: TABLE workspace_posts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_posts IS 'Delovni prostor (080, I75): komentar, oddaja dela, opomba vodje, sistemska objava statusa; user_id brez tujega kljuca.';
+
+
+--
+-- Name: workspace_posts_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_posts_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_posts_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_posts_id_seq OWNED BY public.workspace_posts.id;
+
+
+--
+-- Name: workspace_sections; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_sections (
+    id integer NOT NULL,
+    name text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    principles text DEFAULT ''::text NOT NULL,
+    sort_order integer DEFAULT 0 NOT NULL,
+    archived_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workspace_sections_description_check CHECK ((char_length(description) <= 2000)),
+    CONSTRAINT workspace_sections_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 80))),
+    CONSTRAINT workspace_sections_principles_check CHECK ((char_length(principles) <= 4000))
+);
+
+
+--
+-- Name: TABLE workspace_sections; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_sections IS 'Delovni prostor ekipe (080, I75): razdelki; arhiviranje namesto brisanja.';
+
+
+--
+-- Name: workspace_sections_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_sections_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_sections_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_sections_id_seq OWNED BY public.workspace_sections.id;
+
+
+--
+-- Name: workspace_tasks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_tasks (
+    id integer NOT NULL,
+    section_id integer NOT NULL,
+    title text NOT NULL,
+    body text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'todo'::text NOT NULL,
+    assignee_user_id integer,
+    due_date date,
+    created_by integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    done_at timestamp with time zone,
+    deleted_at timestamp with time zone,
+    CONSTRAINT workspace_tasks_body_check CHECK ((char_length(body) <= 5000)),
+    CONSTRAINT workspace_tasks_status_check CHECK ((status = ANY (ARRAY['todo'::text, 'doing'::text, 'review'::text, 'done'::text]))),
+    CONSTRAINT workspace_tasks_title_check CHECK (((char_length(title) >= 1) AND (char_length(title) <= 200)))
+);
+
+
+--
+-- Name: TABLE workspace_tasks; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_tasks IS 'Delovni prostor (080, I75): naloge; mehko brisanje (deleted_at); assignee_user_id/created_by brez tujega kljuca.';
+
+
+--
+-- Name: workspace_tasks_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_tasks_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_tasks_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_tasks_id_seq OWNED BY public.workspace_tasks.id;
+
+
+--
 -- Name: admin_dejanja id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -2629,6 +2793,27 @@ ALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_
 --
 
 ALTER TABLE ONLY public.vracila ALTER COLUMN id SET DEFAULT nextval('public.vracila_id_seq'::regclass);
+
+
+--
+-- Name: workspace_posts id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_posts ALTER COLUMN id SET DEFAULT nextval('public.workspace_posts_id_seq'::regclass);
+
+
+--
+-- Name: workspace_sections id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_sections ALTER COLUMN id SET DEFAULT nextval('public.workspace_sections_id_seq'::regclass);
+
+
+--
+-- Name: workspace_tasks id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_tasks ALTER COLUMN id SET DEFAULT nextval('public.workspace_tasks_id_seq'::regclass);
 
 
 --
@@ -3053,6 +3238,38 @@ ALTER TABLE ONLY public.vracila_iz_stripa
 
 ALTER TABLE ONLY public.vracila
     ADD CONSTRAINT vracila_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workspace_access workspace_access_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_access
+    ADD CONSTRAINT workspace_access_pkey PRIMARY KEY (section_id, user_id);
+
+
+--
+-- Name: workspace_posts workspace_posts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_posts
+    ADD CONSTRAINT workspace_posts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workspace_sections workspace_sections_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_sections
+    ADD CONSTRAINT workspace_sections_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workspace_tasks workspace_tasks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_tasks
+    ADD CONSTRAINT workspace_tasks_pkey PRIMARY KEY (id);
 
 
 --
@@ -4029,6 +4246,48 @@ CREATE INDEX vracila_pozornost_idx ON public.vracila USING btree (stanje, id) WH
 
 
 --
+-- Name: workspace_access_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_access_user_idx ON public.workspace_access USING btree (user_id);
+
+
+--
+-- Name: workspace_posts_task_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_posts_task_idx ON public.workspace_posts USING btree (task_id, id);
+
+
+--
+-- Name: workspace_posts_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_posts_user_idx ON public.workspace_posts USING btree (user_id) WHERE (user_id IS NOT NULL);
+
+
+--
+-- Name: workspace_tasks_assignee_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_tasks_assignee_idx ON public.workspace_tasks USING btree (assignee_user_id) WHERE ((assignee_user_id IS NOT NULL) AND (deleted_at IS NULL));
+
+
+--
+-- Name: workspace_tasks_created_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_tasks_created_by_idx ON public.workspace_tasks USING btree (created_by) WHERE (created_by IS NOT NULL);
+
+
+--
+-- Name: workspace_tasks_section_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_tasks_section_status_idx ON public.workspace_tasks USING btree (section_id, status);
+
+
+--
 -- Name: events events_odpoved; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -4719,8 +4978,32 @@ ALTER TABLE ONLY public.vracila
 
 
 --
+-- Name: workspace_access workspace_access_section_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_access
+    ADD CONSTRAINT workspace_access_section_id_fkey FOREIGN KEY (section_id) REFERENCES public.workspace_sections(id);
+
+
+--
+-- Name: workspace_posts workspace_posts_task_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_posts
+    ADD CONSTRAINT workspace_posts_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.workspace_tasks(id);
+
+
+--
+-- Name: workspace_tasks workspace_tasks_section_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_tasks
+    ADD CONSTRAINT workspace_tasks_section_id_fkey FOREIGN KEY (section_id) REFERENCES public.workspace_sections(id);
+
+
+--
 -- PostgreSQL database dump complete
 --
 
-\unrestrict Filxoz9AEImHy4nLavJwjm4hCONV05YbzbyQVyLTANFy37Le5Tm4tmM9VkPwksT
+\unrestrict tva1TaskFthhZaHPfMZrRBV4oUUYTDsduC4af0ZvIe1FccaoTMBSR75tMgW7hU5
 
