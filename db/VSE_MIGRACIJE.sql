@@ -4135,7 +4135,7 @@ COMMENT ON COLUMN club_follows.samodejno IS 'TRUE = sledenje vstavil sistem (ura
 -- kamor pise vsaka prijava. Zato user_id / assignee_user_id / created_by / added_by NISO tuji kljuci; DELETE /me jih ob izbrisu racuna ocisti v ISTI transakciji
 -- (dostop se pobrise, dodelitev in avtorstvo postanejo NULL = »izbrisan uporabnik«; besedilo objave ostane, osebni podatek je samo povezava na racun).
 -- Tuji kljuci znotraj workspace_* (section_id, task_id) so pokriti z indeksi z vodilnim stolpcem kljuca (I65): PK (section_id, user_id), (section_id, status), (task_id, id).
--- Dodatni indeksi: workspace_access (user_id) za GET /me in GET /workspace (EXISTS po indeksu), workspace_tasks (assignee_user_id) delni za »moje naloge«,
+-- Dodatni indeksi: workspace_access (user_id) za GET /me in GET /workspace (EXISTS po indeksu), workspace_tasks (assignee_user_id) delni (NOT NULL) za »moje naloge« in ciscenje ob izbrisu racuna,
 -- (created_by) in workspace_posts (user_id) za ciscenje ob izbrisu racuna.
 -- POT NAZAJ: tabele so nove in neodvisne; revert kode ali Render Rollback jih pusti pri miru (nihce jih ne bere). Brez podatkov v produkciji do prve rabe.
 -- lock_timeout 800 ms kot 068-077 (migrate.js ob izteku ponovi).
@@ -4178,7 +4178,7 @@ CREATE TABLE IF NOT EXISTS workspace_tasks (
     deleted_at       TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS workspace_tasks_section_status_idx ON workspace_tasks (section_id, status);
-CREATE INDEX IF NOT EXISTS workspace_tasks_assignee_idx ON workspace_tasks (assignee_user_id) WHERE assignee_user_id IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS workspace_tasks_assignee_idx ON workspace_tasks (assignee_user_id) WHERE assignee_user_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS workspace_tasks_created_by_idx ON workspace_tasks (created_by) WHERE created_by IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS workspace_posts (
@@ -4283,7 +4283,7 @@ INSERT INTO schema_migrations (datoteka, odtis) VALUES
     ('075_sken_prenosi.sql', '5f099b7f1db5147f'),
     ('076_sken_opozorila_poslana.sql', '121d51c5813608f2'),
     ('077_club_follows_samodejno.sql', '2f0a7e1fee383187'),
-    ('080_workspace.sql', '290f8966c56169ca')
+    ('080_workspace.sql', '1b52f44e3a434a90')
 ON CONFLICT (datoteka) DO NOTHING;
 
 COMMIT;

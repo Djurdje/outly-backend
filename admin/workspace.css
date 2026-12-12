@@ -1,0 +1,15 @@
+/* Zavihek »Delovni prostor« (admin/workspace.js, 080). Barve in ostalo iz index.html (:root); brez inline-stilov v JS. */
+.ws-obrazec { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px 14px; align-items:start; margin-bottom:14px }
+.ws-obrazec label small, .ws-dostop-obrazec label small { display:block; font-size:10.5px; letter-spacing:.07em; text-transform:uppercase; color:var(--faint); margin-bottom:4px }
+.ws-obrazec textarea { min-height:90px; resize:vertical; width:100% }
+.ws-siroko { grid-column:1 / -1 }
+.ws-gumbi { display:flex; gap:8px; flex-wrap:wrap; align-items:center }
+.ws-razdelek { margin-bottom:14px }
+.ws-razdelek-arhiv { opacity:.65 }
+.ws-opis { white-space:pre-wrap; font-size:13px; color:var(--faint); margin:6px 0 }
+.ws-stevci { display:flex; gap:14px; flex-wrap:wrap; font-size:12.5px; margin:6px 0 }
+.ws-dostopi { margin-top:10px; padding-top:10px; border-top:1px solid var(--line) }
+.ws-dostop { display:flex; gap:8px; align-items:center; padding:5px 0; border-bottom:1px solid var(--line); flex-wrap:wrap }
+.ws-dostop-ime { flex:1 1 180px; min-width:0; overflow-wrap:anywhere }
+.ws-dostop-obrazec { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px 12px; align-items:end; margin-top:10px }
+.ws-povezava { font-size:13px }

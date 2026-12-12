@@ -15,7 +15,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict tva1TaskFthhZaHPfMZrRBV4oUUYTDsduC4af0ZvIe1FccaoTMBSR75tMgW7hU5
+\restrict JdoyqfPxqOBd4MbdcTwWcHcTSC9EaZHYWvDSPnMzkvwdf9aIcCZCW2ZUdtWMuWU
 
 -- Dumped from database version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
 -- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
@@ -4270,7 +4270,7 @@ CREATE INDEX workspace_posts_user_idx ON public.workspace_posts USING btree (use
 -- Name: workspace_tasks_assignee_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX workspace_tasks_assignee_idx ON public.workspace_tasks USING btree (assignee_user_id) WHERE ((assignee_user_id IS NOT NULL) AND (deleted_at IS NULL));
+CREATE INDEX workspace_tasks_assignee_idx ON public.workspace_tasks USING btree (assignee_user_id) WHERE (assignee_user_id IS NOT NULL);
 
 
 --
@@ -5005,5 +5005,5 @@ ALTER TABLE ONLY public.workspace_tasks
 -- PostgreSQL database dump complete
 --
 
-\unrestrict tva1TaskFthhZaHPfMZrRBV4oUUYTDsduC4af0ZvIe1FccaoTMBSR75tMgW7hU5
+\unrestrict JdoyqfPxqOBd4MbdcTwWcHcTSC9EaZHYWvDSPnMzkvwdf9aIcCZCW2ZUdtWMuWU
 

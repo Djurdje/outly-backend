@@ -85,6 +85,14 @@ app.use(javniPredpomnilnik.razveljaviOdPisanja([
   { metoda: "POST", pot: /^\/reports$/ },
   { metoda: "POST", pot: /^\/me\/blocks\/\d+$/ },
   { metoda: "DELETE", pot: /^\/me\/blocks\/\d+$/ },
+  // Delovni prostor (080): pise samo workspace_* tabele, ki jih noben javni (predpomnjen) odgovor ne bere.
+  { metoda: "POST", pot: /^\/workspace\// },
+  { metoda: "PATCH", pot: /^\/workspace\// },
+  { metoda: "DELETE", pot: /^\/workspace\// },
+  { metoda: "POST", pot: /^\/admin\/api\/workspace\// },
+  { metoda: "PATCH", pot: /^\/admin\/api\/workspace\// },
+  { metoda: "PUT", pot: /^\/admin\/api\/workspace\// },
+  { metoda: "DELETE", pot: /^\/admin\/api\/workspace\// },
 ]));
 // Privzeta omejitev telesa (100 kB) povsod, razen pri paketu skenov brez povezave (do 500 elementov, ima svoj razčlenjevalnik).
 // Stripe webhook rabi SUROVO telo (podpis se preverja nad bajti), zato ga JSON razclenjevalnik preskoci.
@@ -1336,7 +1344,8 @@ app.get("/me", requireAuth, async (req, res) => {
     // en poizvedbeni krog za oba stevca (GET /me tece ob vsakem zagonu aplikacije; indeksa ticket_transfers_to_unseen_idx, guest_list_members_neprebrana_idx).
     const pv = await pool.query(
       `SELECT (SELECT COUNT(*)::int FROM ticket_transfers WHERE to_user_id=$1 AND seen_at IS NULL) AS n,
-              (SELECT COUNT(*)::int ${GUEST_LISTA_NEPREBRANA_IZ} ${GUEST_LISTA_NEPREBRANA_KJE}) AS vabil`, [req.user.userId]);
+              (SELECT COUNT(*)::int ${GUEST_LISTA_NEPREBRANA_IZ} ${GUEST_LISTA_NEPREBRANA_KJE}) AS vabil,
+              EXISTS (SELECT 1 FROM workspace_access wa JOIN workspace_sections ws ON ws.id = wa.section_id WHERE wa.user_id=$1 AND ws.archived_at IS NULL) AS ws_dostop`, [req.user.userId]);
     // Neprebrana obvestila "klub, ki mu slediš, je objavil dogodek" (migracija 019).
     const pk = await pool.query(
       `SELECT COUNT(*)::int AS n FROM club_event_notifications n
@@ -1360,6 +1369,8 @@ app.get("/me", requireAuth, async (req, res) => {
       pending_club_events: pk.rows[0] ? pk.rows[0].n : 0,
       pending_table_service: 0,   // Table service odstranjen (4. 12. 2026); polje za star iOS
       can_transfer_to_guest: mozenPrenosGostu(result.rows[0].role),
+      // Delovni prostor (080, I75): vsaj en nearhiviran razdelek z dostopom ali vloga admin; EXISTS po indeksu workspace_access_user_idx v ze obstojecem krogu.
+      workspace_access: result.rows[0].role === "admin" || !!(pv.rows[0] && pv.rows[0].ws_dostop),
     });
   } catch (err) {
     console.error(err);
@@ -1721,6 +1732,13 @@ app.delete("/me", requireAuth, omeji({ kljuc: "delete", najvec: 5, oknoSekund: 3
       // 1b. Guest lista (035, I24): gostiteljeve liste se preklicejo (neuporabljene vstopnice void), vstopnice, ki jih izbrisani uporabnik drzi kot
       //     povabljenec, so void in mesto se sprosti. Brez tega bi vstopnica z izbrisanim imetnikom (holder_user_id SET NULL) zdrsnila na gostitelja.
       await guestListaPocistiUporabnika(odjemalec, req.user.userId);
+
+      // 1b2. Delovni prostor (080, I75): user_id/assignee_user_id/created_by NISO tuji kljuci (brez zaklepa `users`), zato ciscenje ni v kaskadi: dostop se pobrise,
+      //      dodelitev in avtorstvo postanejo NULL (»izbrisan uporabnik«); besedilo objav ostane. Vse po indeksih (workspace_*_idx), v isti transakciji kot DELETE FROM users.
+      await odjemalec.query("DELETE FROM workspace_access WHERE user_id = $1", [req.user.userId]);
+      await odjemalec.query("UPDATE workspace_tasks SET assignee_user_id = NULL WHERE assignee_user_id = $1", [req.user.userId]);
+      await odjemalec.query("UPDATE workspace_tasks SET created_by = NULL WHERE created_by = $1", [req.user.userId]);
+      await odjemalec.query("UPDATE workspace_posts SET user_id = NULL WHERE user_id = $1", [req.user.userId]);
 
       // 1c. #276 S4: cakajoca (neplacana) narocila se prekliceta, SAMO v tej transakciji. Brez tega bi anonimizacija (user_id -> NULL) pustila odprt Checkout:
       //     kupec bi ga lahko se placal, zakljuci() bi naredil vstopnice brez imetnika, brez potrdila, vracila bi ne bilo (denar bi sel klubu). Preklic sprozi
@@ -5250,6 +5268,11 @@ const agentApi = require("./agent_api").ustvari({
   mailRokMs: () => GOST_POSTA_TIMEOUT_MS, javiNapako: (e) => sentry.porociNapako(e, "agent-nujno"),   // izcrpan mail Martinu: Sentry ERROR (ne warning)
 });
 app.use("/agent/api", agentApi.router);
+// Delovni prostor ekipe v1 (#455, migracija 080, I75; workspace.js): /workspace/* za prijavljene z dostopom (vrstica workspace_access ali vloga admin; brez dostopa 404),
+// /admin/api/workspace/* samo vloga admin (router `admin`). Samo glavni pool, nikoli skenPool; pisanje omejeno na uporabnika (WORKSPACE_PISANJE_NA_URO, privzeto 300/h).
+const workspace = require("./workspace").ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000) });
+app.use("/workspace", workspace.router);
+admin.use("/workspace", workspace.adminRouter);
 app.use("/admin/api", admin);
 
 // ---------------------------

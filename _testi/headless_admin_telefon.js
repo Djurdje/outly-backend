@@ -117,7 +117,7 @@ const dogodki = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, club_id: 1, cl
 const nujno = { nepregledanih: 1, zadnjih_24h: 1, meja_24h: 3, items: [{ id: 7, dejanje: "event.ustavi_prodajo", cilj_tip: "event", cilj_id: 3, cilj_naslov: "Dogodek 3", nujno_at: "2026-10-23T08:00:00Z", nujno_pregledano_at: null,
   spremembe: { sales_paused: true }, prej: { sales_paused: false }, nujno_potrditev: "potrjujem: ustavi prodajo Dogodek 3", nujno_seja: "https://claude.ai/code/session_x", agent_zeton_id: 1, zeton_ime: "agent", mail: "poslan" }] };
 const ZAVIHKI = ["pregled", "opozorila", "dogodki", "prosnje", "klubi", "uporabniki", "predlogi", "agent", "prijave", "vracila", "finance", "guest", "pomoc"];
-const LJUDJE = ["prosnje", "klubi", "uporabniki"], VEC = ["predlogi", "agent", "prijave", "vracila", "finance", "guest", "pomoc"];
+const LJUDJE = ["prosnje", "klubi", "uporabniki", "workspace"], VEC = ["predlogi", "agent", "prijave", "vracila", "finance", "guest", "pomoc"];
 
 (async () => {
   const strezi = http.createServer((req, res) => {
