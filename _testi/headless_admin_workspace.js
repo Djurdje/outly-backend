@@ -70,7 +70,8 @@ function najdiChromium() {
         return json(404, {});
       });
       const page = await ctx.newPage();
-      page.on("console", (m) => { if (m.type() === "error") konzola.push(`[${sirina}] console: ` + m.text()); });
+      // Izjema samo za namerni 404 »oseba brez racuna« (PUT .../access); brskalnik vsak 4xx izpise v konzolo.
+      page.on("console", (m) => { if (m.type() === "error" && !(/status of 404/.test(m.text()) && /\/admin\/api\/workspace\/sections\/\d+\/access$/.test((m.location() || {}).url || ""))) konzola.push(`[${sirina}] console: ` + m.text() + " " + ((m.location() || {}).url || "")); });
       page.on("pageerror", (e) => konzola.push(`[${sirina}] pageerror: ` + e.message));
       return page;
     };
@@ -106,10 +107,16 @@ function najdiChromium() {
       await page.click("text=Ustvari razdelek");
       await cakajDa(page, () => document.querySelectorAll("#ws_koren .ws-razdelek").length === 1).catch(async (e) => { console.log("DEBUG", await page.textContent("#obvestila"), (await page.textContent("#ws_koren")).slice(0, 300), konzola); throw e; });
       preveri((await page.textContent("#ws_koren .ws-razdelek h2")).includes("IT"), "razdelek IT je na seznamu");
-      // dostop po uporabniskem imenu in e-naslovu
-      await page.fill('#ws_koren input[aria-label="E-naslov ali uporabniško ime"]', "ANA");
+      // oseba brez Outly racuna (15. 12. 2026): slovensko sporocilo ob obrazcu, vnos ostane, dostopa ni
+      await page.fill('#ws_koren input[aria-label="E-naslov ali uporabniško ime"]', "nihce@outly.si");
+      await page.click("text=Dodaj dostop");
+      await cakajDa(page, () => { const n = document.querySelector("#ws_koren .ws-dostop-napaka"); return n && !n.hidden && n.textContent.includes("nima Outly računa"); });
+      preveri(await page.inputValue('#ws_koren input[aria-label="E-naslov ali uporabniško ime"]') === "nihce@outly.si" && (await page.$$("#ws_koren .ws-dostop")).length === 0, "brez racuna: sporocilo, vnos ostane, brez dostopa");
+      // dostop po uporabniskem imenu (z @, kot ga ljudje pisejo) in e-naslovu
+      await page.fill('#ws_koren input[aria-label="E-naslov ali uporabniško ime"]', "@ANA");
       await page.click("text=Dodaj dostop");
       await cakajDa(page, () => document.querySelectorAll("#ws_koren .ws-dostop").length === 1);
+      preveri(await page.inputValue('#ws_koren input[aria-label="E-naslov ali uporabniško ime"]') === "" && await page.evaluate(() => document.querySelector("#ws_koren .ws-dostop-napaka").hidden), "po uspehu: vnos prazen, sporocilo skrito");
       await page.fill('#ws_koren input[aria-label="E-naslov ali uporabniško ime"]', "luka@outly.si");
       await page.selectOption('#ws_koren select[aria-label="Raven novega dostopa"]', "lead");
       await page.click("text=Dodaj dostop");
