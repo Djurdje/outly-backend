@@ -13,3 +13,5 @@
 .ws-dostop-ime { flex:1 1 180px; min-width:0; overflow-wrap:anywhere }
 .ws-dostop-obrazec { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px 12px; align-items:end; margin-top:10px }
 .ws-povezava { font-size:13px }
+.ws-dostop-napaka { grid-column:1 / -1; font-size:13px; color:var(--napaka) }
+.ws-dostop-napaka[hidden] { display:none }

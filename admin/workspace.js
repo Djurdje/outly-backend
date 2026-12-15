@@ -32,7 +32,7 @@
 
   let razdelki = null;     // seznam iz API-ja (null = še ni naložen)
   let obrazec = null;      // { id|null, name, description, principles, sort_order } | null
-  const dostopForma = {};  // id razdelka -> { vnos, level }
+  const dostopForma = {};  // id razdelka -> { vnos, level, napaka }
 
   const besedilo = (v) => String(v === null || v === undefined ? "" : v);
   const cele = (n) => (Number.isSafeInteger(Number(n)) ? Number(n) : 0);
@@ -85,12 +85,21 @@
     await varno(async () => { await klic("PATCH", "/admin/api/workspace/sections/" + cele(s.id), { archived: !s.archived }); await osvezi(); });
   }
 
+  // Vrne true ob uspehu. Napaka »oseba nima racuna« je najpogostejsa (vrstica users nastane sele ob prvi prijavi v Outly), zato jo pove po slovensko.
   async function nastaviDostop(s, telo) {
-    await varno(async () => {
-      const r = await klic("PUT", "/admin/api/workspace/sections/" + cele(s.id) + "/access", telo);
-      obvesti(`${besedilo(r.access.username)}: ${RAVEN[r.access.level] || r.access.level}.`, "ok");
-      await osvezi();
-    });
+    let r;
+    try {
+      r = await klic("PUT", "/admin/api/workspace/sections/" + cele(s.id) + "/access", telo);
+    } catch (e) {
+      const sporocilo = e && e.koda === "user_not_found"
+        ? "Ta oseba še nima Outly računa (ali je vnos napačen). Naj se enkrat prijavi v aplikacijo Outly ali na outly.si/app, nato jo dodaj znova."
+        : besedilo(e && e.message);
+      obvesti(sporocilo, "slabo");
+      return { ok: false, sporocilo };
+    }
+    obvesti(`${besedilo(r.access.username)}: ${RAVEN[r.access.level] || r.access.level}.`, "ok");
+    await osvezi();
+    return { ok: true };
   }
   async function odstraniDostop(s, a) {
     const izid = await potrdi({ naslov: "Odstrani dostop?", vsebina: `${besedilo(a.username)} ne bo več videl razdelka »${besedilo(s.name)}«.`, potrdiBesedilo: "Odstrani", nevarno: true });
@@ -102,7 +111,7 @@
     const izbira = h("select", { "aria-label": "Raven dostopa " + besedilo(a.username) },
       Object.keys(RAVEN).map((k) => h("option", { value: k }, RAVEN[k])));
     izbira.value = a.level;
-    izbira.onchange = (ev) => nastaviDostop(s, { user_id: cele(a.user_id), level: ev.currentTarget.value });
+    izbira.onchange = async (ev) => { const izid = await nastaviDostop(s, { user_id: cele(a.user_id), level: ev.currentTarget.value }); if (!izid.ok) narisi(); };   // ob napaki nazaj na shranjeno raven
     return h("div", { class: "ws-dostop" },
       h("span", { class: "ws-dostop-ime" }, h("b", {}, besedilo(a.username)), " · ", besedilo(a.email)),
       izbira,
@@ -117,16 +126,27 @@
     const raven = h("select", { "aria-label": "Raven novega dostopa" }, Object.keys(RAVEN).map((k) => h("option", { value: k }, RAVEN[k])));
     raven.value = f.level;
     raven.onchange = (ev) => { f.level = ev.currentTarget.value; };
-    const dodaj = () => {
-      const v = f.vnos.trim();
-      if (!v) { obvesti("Vpiši e-naslov ali uporabniško ime.", "slabo"); return; }
-      const telo = v.includes("@") ? { email: v, level: f.level } : { username: v, level: f.level };
-      f.vnos = "";
-      nastaviDostop(s, telo);
+    const opomba = h("div", { class: "ws-dostop-napaka", role: "alert" }, besedilo(f.napaka));
+    if (!f.napaka) opomba.hidden = true;
+    const pokaziNapako = (t) => { f.napaka = t; opomba.textContent = t; opomba.hidden = !t; };
+    let tece = false;
+    const dodaj = async () => {
+      if (tece) return;
+      // »@ana« je uporabnisko ime (ne e-naslov); e-naslov ima @ v sredini in piko v domeni.
+      const v = f.vnos.trim().replace(/^@+/, "");
+      if (!v) { pokaziNapako("Vpiši e-naslov ali uporabniško ime."); return; }
+      const jeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+      if (!jeEmail && !/^[A-Za-z0-9_]{1,40}$/.test(v)) { pokaziNapako("To ni ne e-naslov ne uporabniško ime (dovoljene so črke, številke in podčrtaj)."); return; }
+      tece = true; gumb.disabled = true; pokaziNapako("");
+      const izid = await nastaviDostop(s, jeEmail ? { email: v, level: f.level } : { username: v, level: f.level });
+      tece = false; gumb.disabled = false;
+      if (izid.ok) { f.vnos = ""; f.napaka = ""; narisi(); } else pokaziNapako(izid.sporocilo);   // ob napaki vnos ostane, da ga popraviš
     };
+    vnos.onkeydown = (ev) => { if (ev.key === "Enter") { ev.preventDefault(); dodaj(); } };
+    const gumb = h("button", { type: "button", onclick: dodaj }, "Dodaj dostop");
     return h("div", { class: "ws-dostop-obrazec" },
       h("label", {}, h("small", {}, "Dodaj osebo"), vnos), h("label", {}, h("small", {}, "Raven"), raven),
-      h("button", { type: "button", onclick: dodaj }, "Dodaj dostop"));
+      gumb, opomba);
   }
 
   function kartica(s) {
@@ -160,8 +180,9 @@
             h("button", { class: "tih mali", type: "button", onclick: () => window.naloziWorkspace() }, "Osveži"))),
         h("div", { class: "telo" },
           h("p", { class: "telo-opomba" }, "Razdelki ekipe Outly: vsak ima opis (katere naloge sodijo vanje), načela in seznam oseb z dostopom. Admin vidi vse razdelke. Ekipa dela na naslovu ekipa.outly.si s svojim Outly računom."),
+          h("p", { class: "telo-opomba" }, "Dostop dodaš v kartici razdelka (»Dodaj osebo«): vpiši e-naslov ali uporabniško ime. Oseba mora imeti Outly račun (vsaj enkrat prijavljena v aplikacijo ali na outly.si/app)."),
           obrazec ? obrazecRazdelka() : h("button", { type: "button", onclick: () => { obrazec = { id: null, name: "", description: "", principles: "", sort_order: "" }; narisi(); } }, "Nov razdelek"))),
-      ...(seznam.length ? seznam.map(kartica) : [h("div", { class: "prazno" }, razdelki ? "Še ni razdelkov." : "Nalagam …")]));
+      ...(seznam.length ? seznam.map(kartica) : [h("div", { class: "prazno" }, razdelki ? "Še ni razdelkov. Najprej ustvari razdelek (gumb »Nov razdelek« in npr. »Predloga: IT«), nato v njem dodaj osebe." : "Nalagam …")]));
   }
 
   async function osvezi() {
