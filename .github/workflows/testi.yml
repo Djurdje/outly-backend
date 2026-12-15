@@ -54,3 +54,12 @@ jobs:
         run: npm run migrate:stanje
       - name: Testi
         run: npm test
+      # Headless preverjanje admin panela, zavihek Delovni prostor (dodajanje dostopa; Martin 15. 12. 2026, #459). V istem jobu kot npm test,
+      # da je del obveznega checka `testi`. Playwright samo za ta korak (--no-save: package.json in lock ostaneta brez sprememb), razlicica pripeta.
+      - name: Chromium za headless test panela
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+          echo "PW_CHROMIUM=$(node -e "console.log(require('playwright').chromium.executablePath())")" >> "$GITHUB_ENV"
+      - name: Headless admin panel - Delovni prostor
+        run: node _testi/headless_admin_workspace.js
