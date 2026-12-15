@@ -1,5 +1,5 @@
 // Headless preverjanje zavihka »Delovni prostor« v admin panelu (080) proti RESNICNEMU lokalnemu backendu (svoja baza, JWKS stub; stubana samo prijava pri Supabase).
-// NI v `npm test` (rabi Playwright + Chromium):
+// NI v `npm test` (rabi Playwright + Chromium); v CI tece kot korak workflowa Testi (od 15. 12. 2026). Lokalno:
 //   DATABASE_URL=postgres://postgres@localhost:5446/postgres NODE_PATH="$(npm root -g)" SHOTS=/pot/do/posnetkov node _testi/headless_admin_workspace.js
 // Sirini 1280 in 393; konzola brez napak (tudi pageerror); izhodna koda 1, ce kaj odpove. Backend na 6480, JWKS na 6481.
 const crypto = require("crypto");
