@@ -11,6 +11,7 @@
 <link rel="stylesheet" href="telefon.css">
 <link rel="stylesheet" href="mnozicno.css">
 <link rel="stylesheet" href="promo.css">
+<link rel="stylesheet" href="workspace.css">
 <link rel="stylesheet" href="brisanje.css">
 </head>
 <body>
@@ -44,6 +45,7 @@
       <button data-z="prosnje">Prošnje <span class="n skrito" id="nProsenj"></span></button>
       <button data-z="klubi">Klubi</button>
       <button data-z="uporabniki">Uporabniki</button>
+      <button data-z="workspace">Delovni prostor</button>
       <button data-z="dogodki">Dogodki</button>
       <button data-z="guest">Guest lists</button>
       <button data-z="prijave">Reports <span class="n skrito" id="nPrijav"></span></button>
@@ -82,6 +84,11 @@
     <!-- PROMO KODE (admin/promo.js, 065): samo statistika, koda ne spremeni cene -->
     <section id="z-promo" class="skrito">
       <div id="pk_koren"></div>
+    </section>
+
+    <!-- DELOVNI PROSTOR (admin/workspace.js, 080): razdelki, opisi, nacela in dostopi ekipe Outly -->
+    <section id="z-workspace" class="skrito">
+      <div id="ws_koren"></div>
     </section>
 
     <!-- AGENT (admin/agent.js, #330): zetoni za agenta (Claude) samo za branje -->
@@ -277,6 +284,7 @@
 <script src="brisanje.js"></script>
 <script src="navigacija.js"></script>
 <script src="mnozicno.js"></script>
+<script src="workspace.js"></script>
 <script>
 // Panel teče na istem naslovu kot backend (Express streže /admin), zato je
 // osnova kar location.origin. Za lokalni test: ?api=http://localhost:3000
@@ -440,7 +448,7 @@ function pokaziPanel() {
 
 // ---------- zavihki ----------
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => pokaziZavihek(b.dataset.z));
-const nalozi = { pregled: naloziPregled, opozorila: () => (window.naloziOpozorila ? window.naloziOpozorila() : obvesti("Zavihek Opozorila se ni naložil (opozorila.js). Osveži stran.", "slabo")), prosnje: naloziProsnje, klubi: naloziKlube, uporabniki: naloziUporabnike, dogodki: () => (window.naloziDogodke ? window.naloziDogodke() : obvesti("Zavihek Dogodki se ni naložil (dogodki.js). Osveži stran.", "slabo")), guest: naloziGuest, prijave: naloziPrijave, finance: naloziFinance, vracila: naloziVracila, pomoc: naloziPomoc, predlogi: () => (window.naloziPredloge ? window.naloziPredloge() : obvesti("Zavihek Čaka potrditev se ni naložil (predlogi.js). Osveži stran.", "slabo")), promo: () => (window.naloziPromo ? window.naloziPromo() : obvesti("Zavihek Promo kode se ni naložil (promo.js). Osveži stran.", "slabo")), agent: () => (window.naloziAgenta ? window.naloziAgenta() : obvesti("Zavihek Agent se ni naložil (agent.js). Osveži stran.", "slabo")) };
+const nalozi = { pregled: naloziPregled, opozorila: () => (window.naloziOpozorila ? window.naloziOpozorila() : obvesti("Zavihek Opozorila se ni naložil (opozorila.js). Osveži stran.", "slabo")), prosnje: naloziProsnje, klubi: naloziKlube, uporabniki: naloziUporabnike, dogodki: () => (window.naloziDogodke ? window.naloziDogodke() : obvesti("Zavihek Dogodki se ni naložil (dogodki.js). Osveži stran.", "slabo")), guest: naloziGuest, prijave: naloziPrijave, finance: naloziFinance, vracila: naloziVracila, pomoc: naloziPomoc, predlogi: () => (window.naloziPredloge ? window.naloziPredloge() : obvesti("Zavihek Čaka potrditev se ni naložil (predlogi.js). Osveži stran.", "slabo")), promo: () => (window.naloziPromo ? window.naloziPromo() : obvesti("Zavihek Promo kode se ni naložil (promo.js). Osveži stran.", "slabo")), workspace: () => (window.naloziWorkspace ? window.naloziWorkspace() : obvesti("Zavihek Delovni prostor se ni naložil (workspace.js). Osveži stran.", "slabo")), agent: () => (window.naloziAgenta ? window.naloziAgenta() : obvesti("Zavihek Agent se ni naložil (agent.js). Osveži stran.", "slabo")) };
 function pokaziZavihek(z) {
   // Povezava na dogodek (#/dogodki/35) velja samo v zavihku Dogodki; drug zavihek jo pobriše.
   if (z !== "dogodki" && /^#\/dogodki/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search);

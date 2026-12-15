@@ -13,7 +13,7 @@
   if (!panel || !nav || typeof h !== "function") return;
 
   // Skupine: kljuc = data-z gumba v <nav>; znacka = id elementa .n v tem gumbu.
-  const LJUDJE = [["prosnje", "Prošnje", ["nProsenj"]], ["klubi", "Klubi", []], ["uporabniki", "Uporabniki", []]];
+  const LJUDJE = [["prosnje", "Prošnje", ["nProsenj"]], ["klubi", "Klubi", []], ["uporabniki", "Uporabniki", []], ["workspace", "Delovni prostor", []]];
   const VEC = [["predlogi", "Čaka potrditev", ["nPredlogov"]], ["agent", "Agent", []], ["prijave", "Reports", ["nPrijav"]], ["vracila", "Vračila in spori", ["nVracil"]],
     ["finance", "Finance", []], ["promo", "Promo kode", []], ["guest", "Guest lists", []], ["pomoc", "Pomoč – odzivi", []]];
   // Ikone so CSS maske (telefon.css, .ikona.i-<ime>): v kodi ni znakov ali SVG nizov, samo ime ikone.

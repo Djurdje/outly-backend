@@ -1,0 +1,558 @@
+"use strict";
+/**
+ * Delovni prostor ekipe (Workspace) v1: razdelki, naloge, objave (outly-backend#455; migracija 080; ARCHITECTURE »Delovni prostor«, I75).
+ *
+ * Uporabniske poti (router `router`, priklop `app.use("/workspace", ...)`; vse za requireAuth):
+ *   GET /workspace, GET /workspace/mine, GET /workspace/sections/:id,
+ *   POST /workspace/sections/:id/tasks, GET|PATCH|DELETE /workspace/tasks/:id, POST /workspace/tasks/:id/posts, DELETE /workspace/posts/:id
+ * Admin poti (router `adminRouter`, priklop `admin.use("/workspace", ...)` na routerju admin = requireAuth + requireRole("admin")):
+ *   GET|POST /admin/api/workspace/sections, PATCH /sections/:id, PUT /sections/:id/access, DELETE /sections/:id/access/:userId
+ *
+ * Dostop (I75): vrstica v workspace_access ali vloga admin; strezniski preverja ob VSAKEM klicu (vloga je iz baze, ne iz zetona).
+ * Brez dostopa je razdelek/naloga/objava 404 `not_found` (obstoj se ne razkrije, tudi ce obstaja). Arhiviran razdelek: za ne-admine 404.
+ * Brez tujih kljucev na `users` (DECISIONS 2026-10-23 (3)): DELETE /me (index.js) ob izbrisu racuna pobrise dostop in anonimizira avtorstvo.
+ *
+ * Zanesljivost (Martin 1. 10.): SAMO glavni pool, nikoli skenPool; vsaka poizvedba po indeksu z LIMIT; vsaka transakcija z
+ * `statement_timeout` in `lock_timeout`; pisanje je omejeno na uporabnika (omeji, poUporabniku). Sken na vratih ne bere ne pise nobene od teh tabel.
+ * Uporabniski odgovori nikoli ne vsebujejo e-naslova (samo uporabnisko ime); admin odgovori ga smejo.
+ */
+const express = require("express");
+const { preveriUrl } = require("./url_polja");
+const { NEVIDNI } = require("./agent_predlogi");
+
+const STATUSI = ["todo", "doing", "review", "done"];
+const RAVNI = ["member", "lead"];
+const VRSTE_OBJAV = ["comment", "submission", "note"];   // `status` je sistemska: odjemalec je ne sme poslati
+const MEJE = { ime: 80, opisRazdelka: 2000, nacela: 4000, naslov: 200, besedilo: 5000, povezav: 5, slik: 4, dolzinaUrl: 500 };
+const NAJVEC_ODPRTIH = 500, NAJVEC_ZAKLJUCENIH = 100, NAJVEC_OBJAV = 500, NAJVEC_MOJIH = 200, NAJVEC_RAZDELKOV = 200, NAJVEC_CLANOV = 300;
+const PG_INT_MAX = 2147483647;
+
+// Nevidni znaki: v naslovih in imenih vsi (NEVIDNI), v vecvrsticnem besedilu brez U+200D (ZWJ: sestavljeni emojiji).
+const NEVIDNI_BESEDILO = /[\u00AD\u034F\u061C\u200B\u200C\u200E\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/;
+const KONTROLNI_ENA_VRSTICA = /[\u0000-\u001f\u007f-\u009f]/;
+const KONTROLNI_VEC_VRSTIC = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const OSAMLJEN_SUROGAT = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+class NapakaPoti extends Error {
+  constructor(status, telo) { super(telo.error); this.status = status; this.telo = telo; }
+}
+const neveljavno = (polje, sporocilo) => new NapakaPoti(400, { error: "invalid_input", field: polje, message: sporocilo || `${polje} is not valid.` });
+const nenajdeno = () => new NapakaPoti(404, { error: "not_found", message: "Not found." });
+
+function celoId(v) { return /^\d+$/.test(String(v)) && Number(v) >= 1 && Number(v) <= PG_INT_MAX ? Number(v) : null; }
+
+// Besedilo: vrne obrezan niz ali vrze 400 invalid_input s poljem. `vecVrstic` dovoli \n in \t; dolzina v znakih (kodnih tockah, kot char_length v bazi).
+function besedilo(v, polje, { min = 0, max, vecVrstic = false }) {
+  if (typeof v !== "string") throw neveljavno(polje);
+  if (OSAMLJEN_SUROGAT.test(v)) throw neveljavno(polje);
+  let t = vecVrstic ? v.replace(/\r\n?/g, "\n") : v;
+  t = t.trim();
+  if ((vecVrstic ? KONTROLNI_VEC_VRSTIC : KONTROLNI_ENA_VRSTICA).test(t)) throw neveljavno(polje);
+  if ((vecVrstic ? NEVIDNI_BESEDILO : NEVIDNI).test(t)) throw neveljavno(polje);
+  const n = [...t].length;
+  if (n < min || n > max) throw neveljavno(polje, `${polje} must be ${min === 0 ? "at most" : `${min} to`} ${max} characters.`);
+  return t;
+}
+function izbirnoBesedilo(v, polje, opcije) {   // undefined/null = prazen niz
+  return v === undefined || v === null ? "" : besedilo(v, polje, opcije);
+}
+function datumDne(v, polje) {   // null = brez roka; sicer YYYY-MM-DD, ki res obstaja
+  if (v === null) return null;
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw neveljavno(polje, `${polje} must be YYYY-MM-DD.`);
+  const d = new Date(v + "T00:00:00Z");
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== v || d.getUTCFullYear() < 2000 || d.getUTCFullYear() > 2100) throw neveljavno(polje, `${polje} must be YYYY-MM-DD.`);
+  return v;
+}
+function status(v, polje = "status") {
+  if (typeof v !== "string" || !STATUSI.includes(v)) throw neveljavno(polje);
+  return v;
+}
+function uporabnikId(v, polje) {
+  if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= PG_INT_MAX) return v;
+  throw neveljavno(polje);
+}
+
+// Povezave: samo http(s) (url_polja.js: `new URL`, brez uporabnika/gesla, brez presledkov in `\`), do 500 znakov, do 5.
+function povezave(v) {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > MEJE.povezav) throw neveljavno("links");
+  return v.map((x) => {
+    if (typeof x !== "string" || x.trim() === "" || x.length > MEJE.dolzinaUrl) throw neveljavno("links");
+    const r = preveriUrl(x, "links");
+    if (r.napaka || !r.vrednost) throw neveljavno("links");
+    const norm = new URL(r.vrednost).href;   // shrani se normaliziran zapis (kot ga razbere brskalnik)
+    if (norm.length > MEJE.dolzinaUrl) throw neveljavno("links");
+    return norm;
+  });
+}
+// Slike: samo URL-ji NASEGA Cloudinary oblaka (https://res.cloudinary.com/<oblak>/...), do 500 znakov, do 4. Brez oblaka v okolju ni veljavne slike.
+function slike(v, cloudName) {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > MEJE.slik) throw neveljavno("images");
+  return v.map((x) => {
+    if (typeof x !== "string" || x.length > MEJE.dolzinaUrl || !cloudName || !/^[A-Za-z0-9_-]+$/.test(cloudName)) throw neveljavno("images");
+    const r = preveriUrl(x, "images");
+    if (r.napaka || !r.vrednost) throw neveljavno("images");
+    const u = new URL(r.vrednost);
+    // Normaliziran u.href: brez vrat (`:8443`), brez kodiranih poševnic (%2f, %5c) in obratnih poševnic v poti (izmik iz mape oblaka); samo /image/upload/ (ne /image/fetch/ ali /image/list: tuja vsebina prek nasega racuna); pot po razclenitvi (`..` je ze razresen) mora se vedno zaceti z nasim oblakom.
+    if (u.protocol !== "https:" || u.hostname !== "res.cloudinary.com" || u.port !== "" || !u.pathname.startsWith(`/${cloudName}/image/upload/`) || /%2f|%5c|\\/i.test(u.pathname) || u.href.length > MEJE.dolzinaUrl) throw neveljavno("images", "images must be Cloudinary URLs from this account.");
+    return u.href;
+  });
+}
+
+const oseba = (id, ime) => ({ user_id: id === null || id === undefined ? null : Number(id), username: ime === null || ime === undefined ? "" : ime });
+
+// SQL delci. Naloga: cas kot ISO (pg vrne Date), rok kot niz YYYY-MM-DD; stevila objav in opomba po indeksu (task_id, id).
+const NALOGA_STOLPCI = `t.id, t.section_id, t.title, t.status, t.assignee_user_id, ua.username AS assignee_username,
+  to_char(t.due_date, 'YYYY-MM-DD') AS due_date, t.created_by, uc.username AS creator_username, t.created_at, t.updated_at,
+  (SELECT COUNT(*)::int FROM workspace_posts p WHERE p.task_id = t.id AND p.deleted_at IS NULL AND p.kind <> 'status') AS posts_count,
+  EXISTS (SELECT 1 FROM workspace_posts p WHERE p.task_id = t.id AND p.deleted_at IS NULL AND p.kind = 'note') AS has_note`;
+const NALOGA_IZ = `FROM workspace_tasks t
+  LEFT JOIN users ua ON ua.id = t.assignee_user_id
+  LEFT JOIN users uc ON uc.id = t.created_by`;
+
+function nalogaJson(r, dodatno) {
+  return {
+    id: r.id, title: r.title, status: r.status,
+    assignee: r.assignee_user_id === null ? null : oseba(r.assignee_user_id, r.assignee_username),
+    due_date: r.due_date,
+    created_by: oseba(r.created_by, r.creator_username),
+    created_at: r.created_at, updated_at: r.updated_at,
+    posts_count: r.posts_count, has_note: r.has_note,
+    ...(dodatno || {}),
+  };
+}
+
+function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, cloudName = () => process.env.CLOUDINARY_CLOUD_NAME, pisanjaNaUro = 300,
+  statementMs = 5000, zaklepMs = 3000 }) {
+  // Transakcija na glavnem poolu: `statement_timeout` (poizvedba, ki se zatakne, ne drzi povezave) in `lock_timeout` (55P03 -> 503, ne cakanje).
+  // Branje je READ ONLY. Med BEGIN in SET je en krog (simple query z vec stavki).
+  async function vTransakciji(pisanje, fn) {
+    const c = await pool.connect();
+    let pokvarjena = false;
+    try {
+      await c.query(`${pisanje ? "BEGIN" : "BEGIN READ ONLY"}; SET LOCAL statement_timeout = ${Number(statementMs)}; SET LOCAL lock_timeout = ${Number(zaklepMs)}`);
+      const r = await fn(c);
+      await c.query("COMMIT");
+      return r;
+    } catch (e) {
+      try { await c.query("ROLLBACK"); } catch (_) { pokvarjena = true; }
+      throw e;
+    } finally {
+      c.release(pokvarjena ? true : undefined);
+    }
+  }
+  const pot = (kje, fn) => async (req, res) => {
+    try { await fn(req, res); }
+    catch (e) {
+      if (e instanceof NapakaPoti) return res.status(e.status).json(e.telo);
+      return odgovoriNaNapako(res, e, kje);
+    }
+  };
+  const jeAdmin = (req) => req.user.role === "admin";
+
+  // Dostop do razdelka: { id, name, description, principles, level } ali null (razdelka ni / arhiviran in ni admin / brez vrstice dostopa).
+  async function dostopDoRazdelka(c, req, razdelekId) {
+    const r = await c.query(
+      `SELECT s.id, s.name, s.description, s.principles, s.archived_at, a.level
+         FROM workspace_sections s LEFT JOIN workspace_access a ON a.section_id = s.id AND a.user_id = $2
+        WHERE s.id = $1`, [razdelekId, req.user.userId]);
+    const s = r.rows[0];
+    if (!s) return null;
+    if (jeAdmin(req)) return { ...s, level: "lead" };
+    if (!s.level || s.archived_at) return null;
+    return s;
+  }
+  // Naloga (brez izbrisane) z razdelkom in ravnjo klicatelja; null = 404. `zakleni`: FOR UPDATE vrstice naloge (PATCH, DELETE).
+  async function nalogaZDostopom(c, req, nalogaId, zakleni) {
+    const t = await c.query(
+      `SELECT t.id, t.section_id, t.title, t.body, t.status, t.assignee_user_id, t.created_by, to_char(t.due_date, 'YYYY-MM-DD') AS due_date
+         FROM workspace_tasks t WHERE t.id = $1 AND t.deleted_at IS NULL ${zakleni ? "FOR UPDATE OF t" : ""}`, [nalogaId]);
+    if (!t.rows[0]) return null;
+    const razdelek = await dostopDoRazdelka(c, req, t.rows[0].section_id);
+    if (!razdelek) return null;
+    return { naloga: t.rows[0], razdelek, vodja: razdelek.level === "lead", avtor: t.rows[0].created_by === req.user.userId };
+  }
+  // Ali sme biti uporabnik dodeljen v razdelek: SAMO z vrstico dostopa tega razdelka (tudi admin; doda se v panelu). Vsi ostali (neobstojec uporabnik, admin brez vrstice,
+  // uporabnik brez dostopa) dobijo enak odgovor, da clan z ugibanjem ID-jev ne odkrije adminov ali drugih uporabnikov.
+  // FOR KEY SHARE (L1): vrstica dostopa ostane zaklenjena do konca transakcije dodelitve, zato DELETE /me (ki dostop izbrise PRVI, nato popravi naloge in meta) caka, da se dodelitev
+  // potrdi, in jo potem ocisti; brez zaklepa bi dodelitev izbrisanemu ID-ju lahko ostala. VEDNO s transakcijskim odjemalcem `c`. Vrstni red zaklepov mora biti povsod enak
+  // (dostop -> naloga), sicer nastane zastoj: PATCH zato zaklene vrstico dostopa PRED vrstico naloge (glej `dodeljenMozen` v PATCH), DELETE /me pa brise dostop pred posodobitvijo nalog.
+  async function mozenDodeljeni(c, uporabnik, razdelekId) {
+    const r = await c.query("SELECT 1 FROM workspace_access a WHERE a.section_id = $1 AND a.user_id = $2 FOR KEY SHARE", [razdelekId, uporabnik]);
+    return r.rows.length === 1;
+  }
+  async function nalogaIzBaze(c, nalogaId, dodatniStolpci = "") {
+    const r = await c.query(`SELECT ${NALOGA_STOLPCI}${dodatniStolpci} ${NALOGA_IZ} WHERE t.id = $1`, [nalogaId]);
+    return r.rows[0];
+  }
+  async function dodajSistemskoObjavo(c, nalogaId, uporabnik, meta) {
+    await c.query("INSERT INTO workspace_posts (task_id, user_id, kind, meta) VALUES ($1, $2, 'status', $3::jsonb)", [nalogaId, uporabnik, JSON.stringify(meta)]);
+  }
+
+  const omejiPisanje = omeji({ kljuc: "workspace-pisanje", najvec: pisanjaNaUro, oknoSekund: 3600, priNapaki: "lokalno", poUporabniku: true });
+
+  // =====================================================================================================================
+  // Uporabniske poti
+  // =====================================================================================================================
+  const router = express.Router();
+  router.use(requireAuth);
+
+  // GET /workspace: razdelki z dostopom (admin: vsi nearhivirani) s stevci po statusu in »moje odprte«.
+  router.get("/", pot("GET /workspace", async (req, res) => {
+    const uid = req.user.userId;
+    const out = await vTransakciji(false, async (c) => {
+      const raz = jeAdmin(req)
+        ? await c.query(`SELECT s.id, s.name, s.description, 'lead'::text AS level FROM workspace_sections s WHERE s.archived_at IS NULL ORDER BY s.sort_order, s.id LIMIT ${NAJVEC_RAZDELKOV}`)
+        : await c.query(
+          `SELECT s.id, s.name, s.description, a.level FROM workspace_access a JOIN workspace_sections s ON s.id = a.section_id
+            WHERE a.user_id = $1 AND s.archived_at IS NULL ORDER BY s.sort_order, s.id LIMIT ${NAJVEC_RAZDELKOV}`, [uid]);
+      if (!raz.rows.length) return [];
+      const ids = raz.rows.map((s) => s.id);
+      const st = await c.query(
+        `SELECT t.section_id,
+                COUNT(*) FILTER (WHERE t.status = 'todo')::int AS todo, COUNT(*) FILTER (WHERE t.status = 'doing')::int AS doing,
+                COUNT(*) FILTER (WHERE t.status = 'review')::int AS review, COUNT(*) FILTER (WHERE t.status = 'done')::int AS done,
+                COUNT(*) FILTER (WHERE t.assignee_user_id = $2 AND t.status <> 'done')::int AS my_open
+           FROM workspace_tasks t WHERE t.section_id = ANY($1::int[]) AND t.deleted_at IS NULL GROUP BY t.section_id`, [ids, uid]);
+      const po = new Map(st.rows.map((x) => [x.section_id, x]));
+      return raz.rows.map((s) => {
+        const x = po.get(s.id) || { todo: 0, doing: 0, review: 0, done: 0, my_open: 0 };
+        return { id: s.id, name: s.name, description: s.description, level: s.level, counts: { todo: x.todo, doing: x.doing, review: x.review, done: x.done }, my_open: x.my_open };
+      });
+    });
+    return res.json({ sections: out });
+  }));
+
+  // GET /workspace/mine: meni dodeljene odprte naloge (ne done) v razdelkih z dostopom.
+  router.get("/mine", pot("GET /workspace/mine", async (req, res) => {
+    const uid = req.user.userId;
+    const r = await vTransakciji(false, (c) => c.query(
+      `SELECT ${NALOGA_STOLPCI}, s.name AS section_name ${NALOGA_IZ} JOIN workspace_sections s ON s.id = t.section_id
+        WHERE t.assignee_user_id = $1 AND t.deleted_at IS NULL AND t.status <> 'done' AND s.archived_at IS NULL
+          AND ($2::boolean OR EXISTS (SELECT 1 FROM workspace_access a WHERE a.section_id = t.section_id AND a.user_id = $1))
+        ORDER BY t.due_date NULLS LAST, t.updated_at DESC LIMIT ${NAJVEC_MOJIH}`, [uid, jeAdmin(req)]));
+    return res.json({ tasks: r.rows.map((x) => nalogaJson(x, { section_id: x.section_id, section_name: x.section_name })) });
+  }));
+
+  // GET /workspace/sections/:id
+  router.get("/sections/:id", pot("GET /workspace/sections/:id", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const out = await vTransakciji(false, async (c) => {
+      const razdelek = await dostopDoRazdelka(c, req, id);
+      if (!razdelek) throw nenajdeno();
+      const clani = await c.query(
+        `SELECT a.user_id, u.username, a.level FROM workspace_access a JOIN users u ON u.id = a.user_id
+          WHERE a.section_id = $1 ORDER BY (a.level = 'lead') DESC, lower(u.username) LIMIT ${NAJVEC_CLANOV}`, [id]);
+      const odprte = await c.query(
+        `SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.section_id = $1 AND t.status <> 'done' AND t.deleted_at IS NULL ORDER BY t.updated_at DESC, t.id DESC LIMIT ${NAJVEC_ODPRTIH}`, [id]);
+      const zakljucene = await c.query(
+        `SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.section_id = $1 AND t.status = 'done' AND t.deleted_at IS NULL ORDER BY t.done_at DESC NULLS LAST, t.id DESC LIMIT ${NAJVEC_ZAKLJUCENIH}`, [id]);
+      return {
+        section: { id: razdelek.id, name: razdelek.name, description: razdelek.description, principles: razdelek.principles, level: razdelek.level },
+        members: clani.rows.map((m) => ({ user_id: m.user_id, username: m.username, level: m.level })),
+        tasks: [...odprte.rows, ...zakljucene.rows].map((x) => nalogaJson(x)),
+      };
+    });
+    return res.json(out);
+  }));
+
+  // POST /workspace/sections/:id/tasks
+  router.post("/sections/:id/tasks", omejiPisanje, pot("POST /workspace/sections/:id/tasks", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const nova = await vTransakciji(true, async (c) => {
+      const razdelek = await dostopDoRazdelka(c, req, id);
+      if (!razdelek) throw nenajdeno();
+      const naslov = besedilo(b.title, "title", { min: 1, max: MEJE.naslov });
+      const telo = izbirnoBesedilo(b.body, "body", { max: MEJE.besedilo, vecVrstic: true });
+      const stanje = b.status === undefined ? "todo" : status(b.status);
+      const rok = b.due_date === undefined ? null : datumDne(b.due_date, "due_date");
+      const dodeljen = b.assignee_user_id === undefined || b.assignee_user_id === null ? null : uporabnikId(b.assignee_user_id, "assignee_user_id");
+      if (dodeljen !== null && !(await mozenDodeljeni(c, dodeljen, id))) throw new NapakaPoti(400, { error: "assignee_no_access", field: "assignee_user_id", message: "The assignee has no access to this section." });
+      const r = await c.query(
+        `INSERT INTO workspace_tasks (section_id, title, body, status, assignee_user_id, due_date, created_by, done_at)
+         VALUES ($1, $2, $3, $4, $5, $6::date, $7, CASE WHEN $4 = 'done' THEN NOW() END) RETURNING id`,
+        [id, naslov, telo, stanje, dodeljen, rok, req.user.userId]);
+      const t = await nalogaIzBaze(c, r.rows[0].id);
+      return nalogaJson(t, { section_id: id, section_name: razdelek.name, body: telo });
+    });
+    return res.status(201).json({ task: nova });
+  }));
+
+  // GET /workspace/tasks/:id
+  router.get("/tasks/:id", pot("GET /workspace/tasks/:id", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const out = await vTransakciji(false, async (c) => {
+      const d = await nalogaZDostopom(c, req, id, false);
+      if (!d) throw nenajdeno();
+      const t = await nalogaIzBaze(c, id);
+      const objave = await c.query(
+        `SELECT p.id, p.kind, p.body, p.links, p.images, p.meta, p.user_id, u.username, u.role, a.level, p.created_at
+           FROM workspace_posts p LEFT JOIN users u ON u.id = p.user_id
+           LEFT JOIN workspace_access a ON a.section_id = $2 AND a.user_id = p.user_id
+          WHERE p.task_id = $1 AND p.deleted_at IS NULL ORDER BY p.id DESC LIMIT ${NAJVEC_OBJAV}`, [id, d.razdelek.id]);
+      // Imena v sistemskih objavah dodelitve se izracunajo ob branju (v meta sta samo ID-ja); neobstojec uporabnik -> null.
+      const idDodelitev = new Set();
+      for (const p of objave.rows) if (p.kind === "status" && p.meta && p.meta.field === "assignee") for (const k of ["from_user_id", "to_user_id"]) if (Number.isInteger(p.meta[k])) idDodelitev.add(p.meta[k]);
+      const imenaDodelitev = new Map();
+      if (idDodelitev.size) for (const u of (await c.query("SELECT id, username FROM users WHERE id = ANY($1::int[])", [[...idDodelitev]])).rows) imenaDodelitev.set(u.id, u.username);
+      const metaZaOdjemalca = (p) => {
+        if (p.kind !== "status" || !p.meta || p.meta.field !== "assignee") return p.meta;
+        const ime = (uid) => (Number.isInteger(uid) && imenaDodelitev.has(uid) ? imenaDodelitev.get(uid) : null);
+        const od = Number.isInteger(p.meta.from_user_id) ? p.meta.from_user_id : null, doo = Number.isInteger(p.meta.to_user_id) ? p.meta.to_user_id : null;
+        return { field: "assignee", from: ime(od), to: ime(doo), from_user_id: od, to_user_id: doo };
+      };
+      return {
+        task: nalogaJson(t, { section_id: d.razdelek.id, section_name: d.razdelek.name, body: d.naloga.body }),
+        posts: objave.rows.reverse().map((p) => ({
+          id: p.id, kind: p.kind, body: p.body, links: p.links, images: p.images, meta: metaZaOdjemalca(p),
+          author: oseba(p.user_id, p.username), author_level: p.role === "admin" ? "lead" : (p.level || null), created_at: p.created_at,
+        })),
+        can: { edit: d.vodja || d.avtor, delete: d.vodja || d.avtor, note: d.vodja },
+      };
+    });
+    return res.json(out);
+  }));
+
+  // PATCH /workspace/tasks/:id
+  router.patch("/tasks/:id", omejiPisanje, pot("PATCH /workspace/tasks/:id", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const out = await vTransakciji(true, async (c) => {
+      // L1: zaklep vrstice dostopa novega dodeljenega PRED zaklepom naloge (isti vrstni red kot DELETE /me: dostop, nato naloga). Razdelek naloge se ne spreminja.
+      let dodeljenMozen = null;
+      if (typeof b.assignee_user_id === "number" && Number.isInteger(b.assignee_user_id) && b.assignee_user_id >= 1 && b.assignee_user_id <= PG_INT_MAX) {
+        const pr = await c.query("SELECT section_id FROM workspace_tasks WHERE id = $1 AND deleted_at IS NULL", [id]);
+        if (pr.rows[0]) dodeljenMozen = await mozenDodeljeni(c, b.assignee_user_id, pr.rows[0].section_id);
+      }
+      const d = await nalogaZDostopom(c, req, id, true);
+      if (!d) throw nenajdeno();
+      const star = d.naloga;
+      const spremembe = {};   // stolpec -> nova vrednost
+      // Naslov, besedilo in rok: samo avtor ali vodja; polje, ki je enako obstojecemu, se ne steje (odjemalec sme poslati celo nalogo).
+      const urejanje = {};
+      if (b.title !== undefined) urejanje.title = besedilo(b.title, "title", { min: 1, max: MEJE.naslov });
+      if (b.body !== undefined) urejanje.body = izbirnoBesedilo(b.body, "body", { max: MEJE.besedilo, vecVrstic: true });
+      if (b.due_date !== undefined) urejanje.due_date = datumDne(b.due_date, "due_date");
+      for (const [k, v] of Object.entries(urejanje)) if (v !== star[k]) spremembe[k] = v;
+      if (Object.keys(spremembe).length && !(d.vodja || d.avtor)) throw new NapakaPoti(403, { error: "forbidden", message: "Only the author or a lead can edit this task." });
+      let novStatus = null, novDodeljen;
+      if (b.status !== undefined) { novStatus = status(b.status); if (novStatus !== star.status) spremembe.status = novStatus; }
+      if (b.assignee_user_id !== undefined) {
+        novDodeljen = b.assignee_user_id === null ? null : uporabnikId(b.assignee_user_id, "assignee_user_id");
+        if (novDodeljen !== star.assignee_user_id) {
+          if (novDodeljen !== null && dodeljenMozen !== true) throw new NapakaPoti(400, { error: "assignee_no_access", field: "assignee_user_id", message: "The assignee has no access to this section." });
+          spremembe.assignee_user_id = novDodeljen;
+        }
+      }
+      if (Object.keys(spremembe).length) {
+        const polja = [], vrednosti = [];
+        for (const k of ["title", "body", "due_date", "status", "assignee_user_id"]) {
+          if (!(k in spremembe)) continue;
+          vrednosti.push(spremembe[k]);
+          polja.push(k === "due_date" ? `due_date = $${vrednosti.length}::date` : `${k} = $${vrednosti.length}`);
+        }
+        if ("status" in spremembe) polja.push(`done_at = ${spremembe.status === "done" ? "NOW()" : "NULL"}`);
+        vrednosti.push(id);
+        await c.query(`UPDATE workspace_tasks SET ${polja.join(", ")}, updated_at = NOW() WHERE id = $${vrednosti.length}`, vrednosti);
+        if ("status" in spremembe) await dodajSistemskoObjavo(c, id, req.user.userId, { field: "status", from: star.status, to: spremembe.status });
+        if ("assignee_user_id" in spremembe) {
+          // V bazo SAMO ID-ja (imena izracuna branje iz `users`): ime izbrisanega ali preimenovanega uporabnika ne ostane v meta (S1); DELETE /me ID-ja nastavi na NULL.
+          await dodajSistemskoObjavo(c, id, req.user.userId, { field: "assignee", from_user_id: star.assignee_user_id, to_user_id: spremembe.assignee_user_id });
+        }
+      }
+      const t = await nalogaIzBaze(c, id);
+      const telo = (await c.query("SELECT body FROM workspace_tasks WHERE id = $1", [id])).rows[0].body;
+      return nalogaJson(t, { section_id: d.razdelek.id, section_name: d.razdelek.name, body: telo });
+    });
+    return res.json({ task: out });
+  }));
+
+  // DELETE /workspace/tasks/:id: avtor ali vodja; mehko brisanje.
+  router.delete("/tasks/:id", omejiPisanje, pot("DELETE /workspace/tasks/:id", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    await vTransakciji(true, async (c) => {
+      const d = await nalogaZDostopom(c, req, id, true);
+      if (!d) throw nenajdeno();
+      if (!(d.vodja || d.avtor)) throw new NapakaPoti(403, { error: "forbidden", message: "Only the author or a lead can delete this task." });
+      await c.query("UPDATE workspace_tasks SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1", [id]);
+    });
+    return res.status(204).end();
+  }));
+
+  // POST /workspace/tasks/:id/posts
+  router.post("/tasks/:id/posts", omejiPisanje, pot("POST /workspace/tasks/:id/posts", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const objava = await vTransakciji(true, async (c) => {
+      const d = await nalogaZDostopom(c, req, id, false);
+      if (!d) throw nenajdeno();
+      if (typeof b.kind !== "string" || !VRSTE_OBJAV.includes(b.kind)) throw neveljavno("kind", "kind must be comment, submission or note.");   // tudi `status` (sistemska)
+      if (b.kind === "note" && !d.vodja) throw new NapakaPoti(403, { error: "lead_only", message: "Only a lead can add a note." });
+      const telo = izbirnoBesedilo(b.body, "body", { max: MEJE.besedilo, vecVrstic: true });
+      const pov = povezave(b.links), sl = slike(b.images, cloudName());
+      if (telo === "" && !pov.length && !sl.length) throw neveljavno("body", "Add text, a link or an image.");
+      const r = await c.query(
+        `INSERT INTO workspace_posts (task_id, user_id, kind, body, links, images) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb) RETURNING id, kind, body, links, images, meta, created_at`,
+        [id, req.user.userId, b.kind, telo, JSON.stringify(pov), JSON.stringify(sl)]);
+      await c.query("UPDATE workspace_tasks SET updated_at = NOW() WHERE id = $1", [id]);
+      const p = r.rows[0];
+      return { id: p.id, kind: p.kind, body: p.body, links: p.links, images: p.images, meta: p.meta, author: oseba(req.user.userId, req.user.username), author_level: d.vodja ? "lead" : "member", created_at: p.created_at };
+    });
+    return res.status(201).json({ post: objava });
+  }));
+
+  // DELETE /workspace/posts/:id: avtor ali vodja; sistemske objave (status) samo vodja. Mehko brisanje.
+  router.delete("/posts/:id", omejiPisanje, pot("DELETE /workspace/posts/:id", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    await vTransakciji(true, async (c) => {
+      const p = await c.query("SELECT p.id, p.task_id, p.user_id, p.kind FROM workspace_posts p WHERE p.id = $1 AND p.deleted_at IS NULL FOR UPDATE OF p", [id]);
+      if (!p.rows[0]) throw nenajdeno();
+      const d = await nalogaZDostopom(c, req, p.rows[0].task_id, false);
+      if (!d) throw nenajdeno();
+      const avtor = p.rows[0].user_id === req.user.userId && p.rows[0].kind !== "status";
+      if (!(d.vodja || avtor)) throw new NapakaPoti(403, { error: "forbidden", message: "Only the author or a lead can delete this post." });
+      await c.query("UPDATE workspace_posts SET deleted_at = NOW() WHERE id = $1", [id]);
+    });
+    return res.status(204).end();
+  }));
+
+  // =====================================================================================================================
+  // Admin poti (samo vloga admin: router `admin` v index.js ze ima requireAuth + requireRole("admin")); vsaka sprememba = vrstica admin_dejanja v ISTI transakciji.
+  // =====================================================================================================================
+  const adminRouter = express.Router();
+  const skrajsaj = (s) => (typeof s === "string" && [...s].length > 200 ? [...s].slice(0, 200).join("") + "…" : s);
+  const RAZDELEK_ADMIN = `s.id, s.name, s.description, s.principles, s.sort_order, s.archived_at, s.created_at, s.updated_at`;
+  const RAZDELEK_VRNI = "id, name, description, principles, sort_order, archived_at, created_at, updated_at";   // RETURNING (brez predpone tabele)
+  const razdelekJson = (s, dostopi, stevci) => ({
+    id: s.id, name: s.name, description: s.description, principles: s.principles, sort_order: s.sort_order,
+    archived: s.archived_at !== null, archived_at: s.archived_at, created_at: s.created_at, updated_at: s.updated_at,
+    ...(dostopi ? { access: dostopi, members_count: dostopi.length } : {}),
+    ...(stevci ? { counts: stevci } : {}),
+  });
+  const dostopJson = (a) => ({ user_id: a.user_id, username: a.username, email: a.email, level: a.level });
+
+  adminRouter.get("/sections", pot("GET /admin/api/workspace/sections", async (req, res) => {
+    const out = await vTransakciji(false, async (c) => {
+      const raz = await c.query(`SELECT ${RAZDELEK_ADMIN} FROM workspace_sections s ORDER BY (s.archived_at IS NOT NULL), s.sort_order, s.id LIMIT ${NAJVEC_RAZDELKOV}`);
+      const dos = await c.query(
+        `SELECT a.section_id, a.user_id, u.username, u.email, a.level FROM workspace_access a JOIN users u ON u.id = a.user_id
+          ORDER BY a.section_id, (a.level = 'lead') DESC, lower(u.username) LIMIT ${NAJVEC_RAZDELKOV * NAJVEC_CLANOV}`);
+      const st = await c.query(
+        `SELECT t.section_id, COUNT(*) FILTER (WHERE t.status = 'todo')::int AS todo, COUNT(*) FILTER (WHERE t.status = 'doing')::int AS doing,
+                COUNT(*) FILTER (WHERE t.status = 'review')::int AS review, COUNT(*) FILTER (WHERE t.status = 'done')::int AS done
+           FROM workspace_tasks t WHERE t.deleted_at IS NULL GROUP BY t.section_id`);
+      const stPo = new Map(st.rows.map((x) => [x.section_id, { todo: x.todo, doing: x.doing, review: x.review, done: x.done }]));
+      return raz.rows.map((s) => razdelekJson(s, dos.rows.filter((a) => a.section_id === s.id).map(dostopJson), stPo.get(s.id) || { todo: 0, doing: 0, review: 0, done: 0 }));
+    });
+    return res.json({ sections: out });
+  }));
+
+  function preveriSteviloVrstnega(v) {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < -1000000 || v > 1000000) throw neveljavno("sort_order");
+    return v;
+  }
+  adminRouter.post("/sections", pot("POST /admin/api/workspace/sections", async (req, res) => {
+    const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const ime = besedilo(b.name, "name", { min: 1, max: MEJE.ime });
+    const opis = izbirnoBesedilo(b.description, "description", { max: MEJE.opisRazdelka, vecVrstic: true });
+    const nacela = izbirnoBesedilo(b.principles, "principles", { max: MEJE.nacela, vecVrstic: true });
+    const vrstni = b.sort_order === undefined || b.sort_order === null ? 0 : preveriSteviloVrstnega(b.sort_order);
+    const razdelek = await vTransakciji(true, async (c) => {
+      const r = await c.query(
+        `INSERT INTO workspace_sections (name, description, principles, sort_order) VALUES ($1, $2, $3, $4) RETURNING ${RAZDELEK_VRNI}`, [ime, opis, nacela, vrstni]);
+      await zapisiAdminDejanje(c, req, "workspace.section.create", "workspace_section", r.rows[0].id, null, { name: ime, sort_order: vrstni });
+      return razdelekJson(r.rows[0], [], { todo: 0, doing: 0, review: 0, done: 0 });
+    });
+    return res.status(201).json({ section: razdelek });
+  }));
+
+  adminRouter.patch("/sections/:id", pot("PATCH /admin/api/workspace/sections/:id", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const nove = {};
+    if (b.name !== undefined) nove.name = besedilo(b.name, "name", { min: 1, max: MEJE.ime });
+    if (b.description !== undefined) nove.description = izbirnoBesedilo(b.description, "description", { max: MEJE.opisRazdelka, vecVrstic: true });
+    if (b.principles !== undefined) nove.principles = izbirnoBesedilo(b.principles, "principles", { max: MEJE.nacela, vecVrstic: true });
+    if (b.sort_order !== undefined) nove.sort_order = preveriSteviloVrstnega(b.sort_order);
+    if (b.archived !== undefined && typeof b.archived !== "boolean") throw neveljavno("archived");
+    const razdelek = await vTransakciji(true, async (c) => {
+      const r = await c.query(`SELECT ${RAZDELEK_ADMIN} FROM workspace_sections s WHERE s.id = $1 FOR UPDATE OF s`, [id]);
+      const star = r.rows[0];
+      if (!star) throw nenajdeno();
+      const prej = {}, potem = {}, polja = [], vrednosti = [];
+      for (const [k, v] of Object.entries(nove)) {
+        if (v === star[k]) continue;
+        prej[k] = skrajsaj(star[k]); potem[k] = skrajsaj(v);
+        vrednosti.push(v); polja.push(`${k} = $${vrednosti.length}`);
+      }
+      const arhiviranje = b.archived !== undefined && b.archived !== (star.archived_at !== null);
+      if (arhiviranje) polja.push(b.archived ? "archived_at = NOW()" : "archived_at = NULL");
+      if (!polja.length) return razdelekJson(star);
+      vrednosti.push(id);
+      const nov = await c.query(`UPDATE workspace_sections SET ${polja.join(", ")}, updated_at = NOW() WHERE id = $${vrednosti.length} RETURNING ${RAZDELEK_VRNI}`, vrednosti);
+      if (Object.keys(potem).length) await zapisiAdminDejanje(c, req, "workspace.section.update", "workspace_section", id, prej, potem);
+      if (arhiviranje) await zapisiAdminDejanje(c, req, b.archived ? "workspace.section.archive" : "workspace.section.restore", "workspace_section", id, { archived: !b.archived }, { archived: b.archived });
+      return razdelekJson(nov.rows[0]);
+    });
+    return res.json({ section: razdelek });
+  }));
+
+  // PUT /sections/:id/access { user_id | email | username, level }: doda ali spremeni raven.
+  adminRouter.put("/sections/:id/access", pot("PUT /admin/api/workspace/sections/:id/access", async (req, res) => {
+    const id = celoId(req.params.id);
+    if (id === null) throw nenajdeno();
+    const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    if (typeof b.level !== "string" || !RAVNI.includes(b.level)) throw neveljavno("level", "level must be member or lead.");
+    let iskanje;
+    if (b.user_id !== undefined && b.user_id !== null) iskanje = { sql: "u.id = $1", vrednost: uporabnikId(b.user_id, "user_id") };
+    else if (b.email !== undefined && b.email !== null) {
+      if (typeof b.email !== "string" || b.email.length > 254 || b.email.trim() === "") throw neveljavno("email");
+      iskanje = { sql: "u.email = $1", vrednost: b.email.trim().toLowerCase() };
+    } else if (b.username !== undefined && b.username !== null) {
+      if (typeof b.username !== "string" || b.username.length > 40 || b.username.trim() === "") throw neveljavno("username");
+      iskanje = { sql: "lower(u.username) = lower($1)", vrednost: b.username.trim() };
+    } else throw neveljavno("user_id", "Provide user_id, email or username.");
+    const dostop = await vTransakciji(true, async (c) => {
+      const s = await c.query("SELECT s.id FROM workspace_sections s WHERE s.id = $1 FOR SHARE OF s", [id]);
+      if (!s.rows[0]) throw nenajdeno();
+      const u = await c.query(`SELECT u.id, u.username, u.email FROM users u WHERE ${iskanje.sql} LIMIT 1`, [iskanje.vrednost]);
+      if (!u.rows[0]) throw new NapakaPoti(404, { error: "user_not_found", message: "User not found." });
+      const uporabnik = u.rows[0];
+      const star = (await c.query("SELECT level FROM workspace_access WHERE section_id = $1 AND user_id = $2 FOR UPDATE", [id, uporabnik.id])).rows[0];
+      if (!star || star.level !== b.level) {
+        await c.query(
+          `INSERT INTO workspace_access (section_id, user_id, level, added_by) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (section_id, user_id) DO UPDATE SET level = EXCLUDED.level`, [id, uporabnik.id, b.level, req.user.userId]);
+        await zapisiAdminDejanje(c, req, star ? "workspace.access.change" : "workspace.access.add", "workspace_section", id,
+          star ? { user_id: uporabnik.id, level: star.level } : null, { user_id: uporabnik.id, level: b.level });
+      }
+      return dostopJson({ user_id: uporabnik.id, username: uporabnik.username, email: uporabnik.email, level: b.level });
+    });
+    return res.json({ access: dostop });
+  }));
+
+  adminRouter.delete("/sections/:id/access/:userId", pot("DELETE /admin/api/workspace/sections/:id/access/:userId", async (req, res) => {
+    const id = celoId(req.params.id), uid = celoId(req.params.userId);
+    if (id === null || uid === null) throw nenajdeno();
+    await vTransakciji(true, async (c) => {
+      const r = await c.query("DELETE FROM workspace_access WHERE section_id = $1 AND user_id = $2 RETURNING level", [id, uid]);
+      if (!r.rows[0]) throw nenajdeno();
+      await zapisiAdminDejanje(c, req, "workspace.access.remove", "workspace_section", id, { user_id: uid, level: r.rows[0].level }, null);
+    });
+    return res.status(204).end();
+  }));
+
+  return { router, adminRouter };
+}
+
+module.exports = { ustvari, STATUSI, VRSTE_OBJAV };
