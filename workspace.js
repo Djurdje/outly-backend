@@ -517,9 +517,9 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     if (b.user_id !== undefined && b.user_id !== null) iskanje = { sql: "u.id = $1", vrednost: uporabnikId(b.user_id, "user_id") };
     else if (b.email !== undefined && b.email !== null) {
       if (typeof b.email !== "string" || b.email.length > 254 || b.email.trim() === "") throw neveljavno("email");
-      // Brez razlike med velikimi in malimi crkami: vrstice izpred Supabase prijave (11. 9. 2026) imajo lahko e-naslov z velikimi crkami
-      // (users_email_key je obcutljiv na velikost). Natancen zadetek ima prednost. Samo admin pot, tabela users je majhna.
-      iskanje = { sql: "lower(u.email) = $1", vrstni: "(u.email = $1) DESC, u.id", vrednost: b.email.trim().toLowerCase() };
+      // users.email je vedno z malimi crkami (000_osnova, index.js uporabnikIzSupabase); natancno iskanje, NE lower(u.email): prijava povezuje
+      // po natancnem e-naslovu, zato bi morebitna vrstica z velikimi crkami bila osirotela (dostop bi dobil racun, ki ga nihce ne uporablja).
+      iskanje = { sql: "u.email = $1", vrednost: b.email.trim().toLowerCase() };
     } else if (b.username !== undefined && b.username !== null) {
       // »@ana« = »ana« (ljudje uporabnisko ime pisejo z @; @ v imenu ni dovoljen).
       const ime = typeof b.username === "string" ? b.username.trim().replace(/^@+/, "") : "";
@@ -529,7 +529,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     const dostop = await vTransakciji(true, async (c) => {
       const s = await c.query("SELECT s.id FROM workspace_sections s WHERE s.id = $1 FOR SHARE OF s", [id]);
       if (!s.rows[0]) throw nenajdeno();
-      const u = await c.query(`SELECT u.id, u.username, u.email FROM users u WHERE ${iskanje.sql} ORDER BY ${iskanje.vrstni || "u.id"} LIMIT 1`, [iskanje.vrednost]);
+      const u = await c.query(`SELECT u.id, u.username, u.email FROM users u WHERE ${iskanje.sql} LIMIT 1`, [iskanje.vrednost]);
       if (!u.rows[0]) throw new NapakaPoti(404, { error: "user_not_found", message: "No Outly account with this email or username. The person must sign in to Outly (app or outly.si/app) once, then add them again." });
       const uporabnik = u.rows[0];
       const star = (await c.query("SELECT level FROM workspace_access WHERE section_id = $1 AND user_id = $2 FOR UPDATE", [id, uporabnik.id])).rows[0];

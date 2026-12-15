@@ -32,7 +32,7 @@
 
   let razdelki = null;     // seznam iz API-ja (null = še ni naložen)
   let obrazec = null;      // { id|null, name, description, principles, sort_order } | null
-  const dostopForma = {};  // id razdelka -> { vnos, level, napaka }
+  const dostopForma = {};  // id razdelka -> { vnos, level, napaka, tece } (tece prezivi ponovni izris, npr. »Osveži« med klicem)
 
   const besedilo = (v) => String(v === null || v === undefined ? "" : v);
   const cele = (n) => (Number.isSafeInteger(Number(n)) ? Number(n) : 0);
@@ -129,21 +129,22 @@
     const opomba = h("div", { class: "ws-dostop-napaka", role: "alert" }, besedilo(f.napaka));
     if (!f.napaka) opomba.hidden = true;
     const pokaziNapako = (t) => { f.napaka = t; opomba.textContent = t; opomba.hidden = !t; };
-    let tece = false;
     const dodaj = async () => {
-      if (tece) return;
+      if (f.tece) return;
       // »@ana« je uporabnisko ime (ne e-naslov); e-naslov ima @ v sredini in piko v domeni.
       const v = f.vnos.trim().replace(/^@+/, "");
       if (!v) { pokaziNapako("Vpiši e-naslov ali uporabniško ime."); return; }
       const jeEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
-      if (!jeEmail && !/^[A-Za-z0-9_]{1,40}$/.test(v)) { pokaziNapako("To ni ne e-naslov ne uporabniško ime (dovoljene so črke, številke in podčrtaj)."); return; }
-      tece = true; gumb.disabled = true; pokaziNapako("");
+      if (!jeEmail && (v.length > 40 || /[\s@]/.test(v))) { pokaziNapako("To ni ne e-naslov ne uporabniško ime."); return; }
+      f.tece = true; gumb.disabled = true; pokaziNapako("");
       const izid = await nastaviDostop(s, jeEmail ? { email: v, level: f.level } : { username: v, level: f.level });
-      tece = false; gumb.disabled = false;
-      if (izid.ok) { f.vnos = ""; f.napaka = ""; narisi(); } else pokaziNapako(izid.sporocilo);   // ob napaki vnos ostane, da ga popraviš
+      f.tece = false;
+      if (izid.ok) { f.vnos = ""; f.napaka = ""; } else f.napaka = izid.sporocilo;   // ob napaki vnos ostane, da ga popraviš
+      narisi();   // obrazec iz stanja f (velja tudi, ce je bil medtem ponovno izrisan)
     };
     vnos.onkeydown = (ev) => { if (ev.key === "Enter") { ev.preventDefault(); dodaj(); } };
     const gumb = h("button", { type: "button", onclick: dodaj }, "Dodaj dostop");
+    gumb.disabled = !!f.tece;
     return h("div", { class: "ws-dostop-obrazec" },
       h("label", {}, h("small", {}, "Dodaj osebo"), vnos), h("label", {}, h("small", {}, "Raven"), raven),
       gumb, opomba);

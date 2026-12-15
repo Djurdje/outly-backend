@@ -120,14 +120,9 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
     assert(r.status === 404 && r.body.error === "user_not_found", "neznano ime: 404 user_not_found");
     r = await dostop(IT, { user_id: 99999, level: "member" });
     assert(r.status === 404 && r.body.error === "user_not_found", "neznan user_id: 404 user_not_found");
-    // Martin 15. 12. 2026 (»na admin panelu ne mores dodajat dostopa«): ime z @ (kot ga ljudje pisejo), e-naslov z velikimi crkami v bazi
-    // (vrstice izpred Supabase prijave) in jasno sporocilo, zakaj osebe ni (nima Outly racuna).
+    // Martin 15. 12. 2026 (»na admin panelu ne mores dodajat dostopa«): ime z @ (kot ga ljudje pisejo) in jasno sporocilo, zakaj osebe ni (nima Outly racuna).
     r = await dostop(IT, { username: "@ana", level: "member" });
     assert(r.status === 200 && r.body.access.user_id === ID.ana, "ime z @ spredaj: najde uporabnika", r.body);
-    await pool.query("UPDATE users SET email = 'Bor@Outly.si' WHERE id = $1", [ID.bor]);
-    r = await dostop(IT, { email: "bor@outly.si", level: "member" });
-    assert(r.status === 200 && r.body.access.user_id === ID.bor, "e-naslov z velikimi crkami v bazi: najde uporabnika", r.body);
-    await pool.query("UPDATE users SET email = 'bor@outly.si' WHERE id = $1", [ID.bor]);
     r = await dostop(IT, { email: "nihce@outly.si", level: "member" });
     assert(r.status === 404 && /sign in/i.test(String(r.body.message)), "neznan e-naslov: sporocilo pove, da se mora oseba najprej prijaviti", r.body);
     assert((await dostop(IT, { user_id: ID.ana, level: "sef" })).status === 400, "neveljavna raven: 400");
