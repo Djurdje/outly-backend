@@ -1,6 +1,7 @@
 "use strict";
 /**
  * Delovni prostor ekipe (Workspace) v1: razdelki, naloge, objave (outly-backend#455; migracija 080; ARCHITECTURE »Delovni prostor«, I75).
+ * v2 (outly-backend#461; migracija 081): glavna naloga + podnaloge (ena raven, isti razdelek) in prioriteta low|normal|high|urgent.
  *
  * Uporabniske poti (router `router`, priklop `app.use("/workspace", ...)`; vse za requireAuth):
  *   GET /workspace, GET /workspace/mine, GET /workspace/sections/:id,
@@ -22,6 +23,9 @@ const { NEVIDNI } = require("./agent_predlogi");
 
 const STATUSI = ["todo", "doing", "review", "done"];
 const RAVNI = ["member", "lead"];
+const PRIORITETE = ["low", "normal", "high", "urgent"];   // v bazi SMALLINT 0..3 (indeks v tem seznamu); privzeto normal = 1
+const PRIVZETA_PRIORITETA = 1;
+const NAJVEC_PODNALOG = 100;
 const VRSTE_OBJAV = ["comment", "submission", "note"];   // `status` je sistemska: odjemalec je ne sme poslati
 const MEJE = { ime: 80, opisRazdelka: 2000, nacela: 4000, naslov: 200, besedilo: 5000, povezav: 5, slik: 4, dolzinaUrl: 500 };
 const NAJVEC_ODPRTIH = 500, NAJVEC_ZAKLJUCENIH = 100, NAJVEC_OBJAV = 500, NAJVEC_MOJIH = 200, NAJVEC_RAZDELKOV = 200, NAJVEC_CLANOV = 300;
@@ -67,6 +71,11 @@ function status(v, polje = "status") {
   if (typeof v !== "string" || !STATUSI.includes(v)) throw neveljavno(polje);
   return v;
 }
+function prioriteta(v, polje = "priority") {   // niz low|normal|high|urgent -> 0..3; karkoli drugega (tudi null in stevilo) je 400
+  const i = typeof v === "string" ? PRIORITETE.indexOf(v) : -1;
+  if (i < 0) throw neveljavno(polje, `${polje} must be one of low, normal, high, urgent.`);
+  return i;
+}
 function uporabnikId(v, polje) {
   if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= PG_INT_MAX) return v;
   throw neveljavno(polje);
@@ -105,11 +114,22 @@ const oseba = (id, ime) => ({ user_id: id === null || id === undefined ? null : 
 // SQL delci. Naloga: cas kot ISO (pg vrne Date), rok kot niz YYYY-MM-DD; stevila objav in opomba po indeksu (task_id, id).
 const NALOGA_STOLPCI = `t.id, t.section_id, t.title, t.status, t.assignee_user_id, ua.username AS assignee_username,
   to_char(t.due_date, 'YYYY-MM-DD') AS due_date, t.created_by, uc.username AS creator_username, t.created_at, t.updated_at,
+  t.parent_task_id, t.priority, pt.title AS parent_title,
+  (SELECT COUNT(*)::int FROM workspace_tasks sn WHERE sn.parent_task_id = t.id AND sn.deleted_at IS NULL) AS subtasks_total,
+  (SELECT COUNT(*)::int FROM workspace_tasks sn WHERE sn.parent_task_id = t.id AND sn.deleted_at IS NULL AND sn.status = 'done') AS subtasks_done,
   (SELECT COUNT(*)::int FROM workspace_posts p WHERE p.task_id = t.id AND p.deleted_at IS NULL AND p.kind <> 'status') AS posts_count,
   EXISTS (SELECT 1 FROM workspace_posts p WHERE p.task_id = t.id AND p.deleted_at IS NULL AND p.kind = 'note') AS has_note`;
 const NALOGA_IZ = `FROM workspace_tasks t
   LEFT JOIN users ua ON ua.id = t.assignee_user_id
-  LEFT JOIN users uc ON uc.id = t.created_by`;
+  LEFT JOIN users uc ON uc.id = t.created_by
+  LEFT JOIN workspace_tasks pt ON pt.id = t.parent_task_id`;
+
+// Razvrscanje (#461): prioriteta padajoce (nujno prvo), rok narascajoce (brez roka zadaj), id narascajoce. SQL (indeks workspace_tasks_section_priority_idx) in JS morata dati isti vrstni red.
+const RAZVRSTI_NALOGE = "t.priority DESC, t.due_date ASC NULLS LAST, t.id ASC";
+const primerjajNaloge = (a, b) => (b.priority - a.priority)
+  || ((a.due_date === null) - (b.due_date === null))
+  || (a.due_date === b.due_date ? 0 : a.due_date < b.due_date ? -1 : 1)
+  || (a.id - b.id);
 
 function nalogaJson(r, dodatno) {
   return {
@@ -119,6 +139,9 @@ function nalogaJson(r, dodatno) {
     created_by: oseba(r.created_by, r.creator_username),
     created_at: r.created_at, updated_at: r.updated_at,
     posts_count: r.posts_count, has_note: r.has_note,
+    parent_task_id: r.parent_task_id, priority: PRIORITETE[r.priority],
+    subtasks_total: r.subtasks_total, subtasks_done: r.subtasks_done,
+    ...(r.parent_task_id === null ? {} : { parent: { id: r.parent_task_id, title: r.parent_title } }),
     ...(dodatno || {}),
   };
 }
@@ -166,7 +189,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
   // Naloga (brez izbrisane) z razdelkom in ravnjo klicatelja; null = 404. `zakleni`: FOR UPDATE vrstice naloge (PATCH, DELETE).
   async function nalogaZDostopom(c, req, nalogaId, zakleni) {
     const t = await c.query(
-      `SELECT t.id, t.section_id, t.title, t.body, t.status, t.assignee_user_id, t.created_by, to_char(t.due_date, 'YYYY-MM-DD') AS due_date
+      `SELECT t.id, t.section_id, t.parent_task_id, t.title, t.body, t.status, t.priority, t.assignee_user_id, t.created_by, to_char(t.due_date, 'YYYY-MM-DD') AS due_date
          FROM workspace_tasks t WHERE t.id = $1 AND t.deleted_at IS NULL ${zakleni ? "FOR UPDATE OF t" : ""}`, [nalogaId]);
     if (!t.rows[0]) return null;
     const razdelek = await dostopDoRazdelka(c, req, t.rows[0].section_id);
@@ -198,7 +221,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
   const router = express.Router();
   router.use(requireAuth);
 
-  // GET /workspace: razdelki z dostopom (admin: vsi nearhivirani) s stevci po statusu in »moje odprte«.
+  // GET /workspace: razdelki z dostopom (admin: vsi nearhivirani) s stevci GLAVNIH nalog po statusu in »moje odprte« (glavne + podnaloge, dodeljene meni, ki niso done).
   router.get("/", pot("GET /workspace", async (req, res) => {
     const uid = req.user.userId;
     const out = await vTransakciji(false, async (c) => {
@@ -211,8 +234,8 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const ids = raz.rows.map((s) => s.id);
       const st = await c.query(
         `SELECT t.section_id,
-                COUNT(*) FILTER (WHERE t.status = 'todo')::int AS todo, COUNT(*) FILTER (WHERE t.status = 'doing')::int AS doing,
-                COUNT(*) FILTER (WHERE t.status = 'review')::int AS review, COUNT(*) FILTER (WHERE t.status = 'done')::int AS done,
+                COUNT(*) FILTER (WHERE t.parent_task_id IS NULL AND t.status = 'todo')::int AS todo, COUNT(*) FILTER (WHERE t.parent_task_id IS NULL AND t.status = 'doing')::int AS doing,
+                COUNT(*) FILTER (WHERE t.parent_task_id IS NULL AND t.status = 'review')::int AS review, COUNT(*) FILTER (WHERE t.parent_task_id IS NULL AND t.status = 'done')::int AS done,
                 COUNT(*) FILTER (WHERE t.assignee_user_id = $2 AND t.status <> 'done')::int AS my_open
            FROM workspace_tasks t WHERE t.section_id = ANY($1::int[]) AND t.deleted_at IS NULL GROUP BY t.section_id`, [ids, uid]);
       const po = new Map(st.rows.map((x) => [x.section_id, x]));
@@ -224,7 +247,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     return res.json({ sections: out });
   }));
 
-  // GET /workspace/mine: meni dodeljene odprte naloge (ne done) v razdelkih z dostopom.
+  // GET /workspace/mine: meni dodeljene odprte naloge (ne done) v razdelkih z dostopom; glavne IN podnaloge (te z `parent { id, title }`).
   router.get("/mine", pot("GET /workspace/mine", async (req, res) => {
     const uid = req.user.userId;
     const r = await vTransakciji(false, (c) => c.query(
@@ -246,19 +269,19 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
         `SELECT a.user_id, u.username, a.level FROM workspace_access a JOIN users u ON u.id = a.user_id
           WHERE a.section_id = $1 ORDER BY (a.level = 'lead') DESC, lower(u.username) LIMIT ${NAJVEC_CLANOV}`, [id]);
       const odprte = await c.query(
-        `SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.section_id = $1 AND t.status <> 'done' AND t.deleted_at IS NULL ORDER BY t.updated_at DESC, t.id DESC LIMIT ${NAJVEC_ODPRTIH}`, [id]);
+        `SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.section_id = $1 AND t.parent_task_id IS NULL AND t.status <> 'done' AND t.deleted_at IS NULL ORDER BY ${RAZVRSTI_NALOGE} LIMIT ${NAJVEC_ODPRTIH}`, [id]);
       const zakljucene = await c.query(
-        `SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.section_id = $1 AND t.status = 'done' AND t.deleted_at IS NULL ORDER BY t.done_at DESC NULLS LAST, t.id DESC LIMIT ${NAJVEC_ZAKLJUCENIH}`, [id]);
+        `SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.section_id = $1 AND t.parent_task_id IS NULL AND t.status = 'done' AND t.deleted_at IS NULL ORDER BY t.done_at DESC NULLS LAST, t.id DESC LIMIT ${NAJVEC_ZAKLJUCENIH}`, [id]);
       return {
         section: { id: razdelek.id, name: razdelek.name, description: razdelek.description, principles: razdelek.principles, level: razdelek.level },
         members: clani.rows.map((m) => ({ user_id: m.user_id, username: m.username, level: m.level })),
-        tasks: [...odprte.rows, ...zakljucene.rows].map((x) => nalogaJson(x)),
+        tasks: [...odprte.rows, ...zakljucene.rows].sort(primerjajNaloge).map((x) => nalogaJson(x)),   // odprte (do 500) + zadnjih 100 done, skupaj po pogodbi #461
       };
     });
     return res.json(out);
   }));
 
-  // POST /workspace/sections/:id/tasks
+  // POST /workspace/sections/:id/tasks (v2: izbirno `priority` in `parent_task_id`; podnaloga mora imeti glavno nalogo v ISTEM razdelku, brez podnalog pod podnalogo, najvec 100 podnalog na glavno)
   router.post("/sections/:id/tasks", omejiPisanje, pot("POST /workspace/sections/:id/tasks", async (req, res) => {
     const id = celoId(req.params.id);
     if (id === null) throw nenajdeno();
@@ -271,11 +294,23 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const stanje = b.status === undefined ? "todo" : status(b.status);
       const rok = b.due_date === undefined ? null : datumDne(b.due_date, "due_date");
       const dodeljen = b.assignee_user_id === undefined || b.assignee_user_id === null ? null : uporabnikId(b.assignee_user_id, "assignee_user_id");
+      const prio = b.priority === undefined ? PRIVZETA_PRIORITETA : prioriteta(b.priority);
+      const nadrejena = b.parent_task_id === undefined || b.parent_task_id === null ? null : uporabnikId(b.parent_task_id, "parent_task_id");   // enaka pravila kot za ID (celo stevilo >= 1)
+      // Vrstni red zaklepov (kot PATCH/DELETE /me): najprej vrstica dostopa (FOR KEY SHARE v mozenDodeljeni), SELE NATO nadrejena naloga; obratno bi lahko zastoj naredil DELETE /me.
       if (dodeljen !== null && !(await mozenDodeljeni(c, dodeljen, id))) throw new NapakaPoti(400, { error: "assignee_no_access", field: "assignee_user_id", message: "The assignee has no access to this section." });
+      if (nadrejena !== null) {
+        // FOR NO KEY UPDATE: dve sociasni ustvarjanji pod isto glavno se vrstita (druga po zaklepu prebere novo stanje in prešteje podnaloge), tuji kljuci drugih (FOR KEY SHARE) pa ne cakajo.
+        // Neobstojeca, izbrisana in glavna iz DRUGEGA razdelka dobijo ISTI odgovor (I75: obstoj naloge v razdelku brez dostopa se ne razkrije).
+        const g = await c.query("SELECT id, section_id, parent_task_id FROM workspace_tasks WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE", [nadrejena]);
+        if (!g.rows[0] || g.rows[0].section_id !== id) throw neveljavno("parent_task_id", "The parent task does not exist in this section.");
+        if (g.rows[0].parent_task_id !== null) throw neveljavno("parent_task_id", "A subtask cannot have subtasks.");
+        const n = (await c.query("SELECT COUNT(*)::int AS n FROM workspace_tasks WHERE parent_task_id = $1 AND deleted_at IS NULL", [nadrejena])).rows[0].n;
+        if (n >= NAJVEC_PODNALOG) throw neveljavno("parent_task_id", `A task can have at most ${NAJVEC_PODNALOG} subtasks.`);
+      }
       const r = await c.query(
-        `INSERT INTO workspace_tasks (section_id, title, body, status, assignee_user_id, due_date, created_by, done_at)
-         VALUES ($1, $2, $3, $4, $5, $6::date, $7, CASE WHEN $4 = 'done' THEN NOW() END) RETURNING id`,
-        [id, naslov, telo, stanje, dodeljen, rok, req.user.userId]);
+        `INSERT INTO workspace_tasks (section_id, title, body, status, assignee_user_id, due_date, created_by, done_at, parent_task_id, priority)
+         VALUES ($1, $2, $3, $4, $5, $6::date, $7, CASE WHEN $4 = 'done' THEN NOW() END, $8, $9) RETURNING id`,
+        [id, naslov, telo, stanje, dodeljen, rok, req.user.userId, nadrejena, prio]);
       const t = await nalogaIzBaze(c, r.rows[0].id);
       return nalogaJson(t, { section_id: id, section_name: razdelek.name, body: telo });
     });
@@ -290,6 +325,10 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const d = await nalogaZDostopom(c, req, id, false);
       if (!d) throw nenajdeno();
       const t = await nalogaIzBaze(c, id);
+      // Glavna naloga: njene podnaloge (enaka oblika, enako razvrscene; po delnem indeksu workspace_tasks_parent_idx, najvec 100 = meja podnalog). Podnaloga ima namesto tega `parent`.
+      const podnaloge = d.naloga.parent_task_id === null
+        ? (await c.query(`SELECT ${NALOGA_STOLPCI} ${NALOGA_IZ} WHERE t.parent_task_id = $1 AND t.deleted_at IS NULL ORDER BY ${RAZVRSTI_NALOGE} LIMIT ${NAJVEC_PODNALOG}`, [id])).rows
+        : null;
       const objave = await c.query(
         `SELECT p.id, p.kind, p.body, p.links, p.images, p.meta, p.user_id, u.username, u.role, a.level, p.created_at
            FROM workspace_posts p LEFT JOIN users u ON u.id = p.user_id
@@ -308,6 +347,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       };
       return {
         task: nalogaJson(t, { section_id: d.razdelek.id, section_name: d.razdelek.name, body: d.naloga.body }),
+        ...(podnaloge ? { subtasks: podnaloge.map((x) => nalogaJson(x)) } : {}),
         posts: objave.rows.reverse().map((p) => ({
           id: p.id, kind: p.kind, body: p.body, links: p.links, images: p.images, meta: metaZaOdjemalca(p),
           author: oseba(p.user_id, p.username), author_level: p.role === "admin" ? "lead" : (p.level || null), created_at: p.created_at,
@@ -339,6 +379,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       if (b.title !== undefined) urejanje.title = besedilo(b.title, "title", { min: 1, max: MEJE.naslov });
       if (b.body !== undefined) urejanje.body = izbirnoBesedilo(b.body, "body", { max: MEJE.besedilo, vecVrstic: true });
       if (b.due_date !== undefined) urejanje.due_date = datumDne(b.due_date, "due_date");
+      if (b.priority !== undefined) urejanje.priority = prioriteta(b.priority);   // v2: tudi samo avtor ali vodja; `parent_task_id` se v PATCH NE bere (nastavi se samo ob ustvarjanju)
       for (const [k, v] of Object.entries(urejanje)) if (v !== star[k]) spremembe[k] = v;
       if (Object.keys(spremembe).length && !(d.vodja || d.avtor)) throw new NapakaPoti(403, { error: "forbidden", message: "Only the author or a lead can edit this task." });
       let novStatus = null, novDodeljen;
@@ -352,7 +393,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       }
       if (Object.keys(spremembe).length) {
         const polja = [], vrednosti = [];
-        for (const k of ["title", "body", "due_date", "status", "assignee_user_id"]) {
+        for (const k of ["title", "body", "due_date", "priority", "status", "assignee_user_id"]) {
           if (!(k in spremembe)) continue;
           vrednosti.push(spremembe[k]);
           polja.push(k === "due_date" ? `due_date = $${vrednosti.length}::date` : `${k} = $${vrednosti.length}`);
@@ -361,6 +402,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
         vrednosti.push(id);
         await c.query(`UPDATE workspace_tasks SET ${polja.join(", ")}, updated_at = NOW() WHERE id = $${vrednosti.length}`, vrednosti);
         if ("status" in spremembe) await dodajSistemskoObjavo(c, id, req.user.userId, { field: "status", from: star.status, to: spremembe.status });
+        if ("priority" in spremembe) await dodajSistemskoObjavo(c, id, req.user.userId, { field: "priority", from: PRIORITETE[star.priority], to: PRIORITETE[spremembe.priority] });
         if ("assignee_user_id" in spremembe) {
           // V bazo SAMO ID-ja (imena izracuna branje iz `users`): ime izbrisanega ali preimenovanega uporabnika ne ostane v meta (S1); DELETE /me ID-ja nastavi na NULL.
           await dodajSistemskoObjavo(c, id, req.user.userId, { field: "assignee", from_user_id: star.assignee_user_id, to_user_id: spremembe.assignee_user_id });
@@ -382,6 +424,8 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       if (!d) throw nenajdeno();
       if (!(d.vodja || d.avtor)) throw new NapakaPoti(403, { error: "forbidden", message: "Only the author or a lead can delete this task." });
       await c.query("UPDATE workspace_tasks SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1", [id]);
+      // v2: izbris glavne mehko izbrise tudi njene podnaloge, v ISTI transakciji (delni indeks workspace_tasks_parent_idx; pri podnalogi ni vrstic).
+      await c.query("UPDATE workspace_tasks SET deleted_at = NOW(), updated_at = NOW() WHERE parent_task_id = $1 AND deleted_at IS NULL", [id]);
     });
     return res.status(204).end();
   }));
