@@ -12,7 +12,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const { Pool } = require("pg");
+const { Pool, Client } = require("pg");
 
 const DB = process.env.DATABASE_URL;
 if (!DB) { console.error("DATABASE_URL manjka"); process.exit(1); }
@@ -41,6 +41,17 @@ function zeton(email, sub) {
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 let ok = 0, fail = 0;
 function assert(cond, msg, extra) { if (cond) { ok++; console.log("  ✓", msg); } else { fail++; console.log("  ✗", msg, extra !== undefined ? JSON.stringify(extra) : ""); } }
+const spi = (ms) => new Promise((r) => setTimeout(r, ms));
+// Stranska povezava, ki drzi zaklep: vsili DETERMINISTICNO prepletanje (sociasni zahtevki se ustavijo na zaklepu, nato jih sprostimo).
+async function stranskaTransakcija(sql, vrednosti) {
+  const c = new Client({ connectionString: DB });
+  await c.connect();
+  await c.query("BEGIN");
+  await c.query(sql, vrednosti);
+  return { c, konec: async (potrdi) => { try { await c.query(potrdi ? "COMMIT" : "ROLLBACK"); } finally { await c.end(); } } };
+}
+async function cakajoci(pool) { return (await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()")).rows[0].n; }
+async function pocakajCakajoce(pool, n, ms = 2500) { const t = Date.now(); while (Date.now() - t < ms) { if ((await cakajoci(pool)) >= n) return true; await spi(20); } return false; }
 async function api(method, p, token, body) {
   const r = await fetch(BASE + p, { method, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const t = await r.text(); let j; try { j = JSON.parse(t); } catch { j = t; }
@@ -158,10 +169,15 @@ async function api(method, p, token, body) {
     console.log("\n# 6. Meja 100 podnalog (tudi sociasno), izbrisane se ne stejejo");
     r = await nova(IT, "ana", { title: "Glavna z mejo" });
     const MM = r.body.task.id;
-    await pool.query("INSERT INTO workspace_tasks (section_id, title, parent_task_id, created_by) SELECT $1, 'p' || g, $2, $3 FROM generate_series(1, 98) g", [IT, MM, ID.ana]);
-    const sociasno = await Promise.all([1, 2, 3, 4, 5, 6].map((i) => nova(IT, ["ana", "bor", "luka"][i % 3], { title: "Sociasna " + i, parent_task_id: MM })));
-    const uspesne = sociasno.filter((x) => x.status === 201).length;
-    assert(uspesne === 2 && sociasno.filter((x) => x.status === 400 && x.body.field === "parent_task_id").length === 4, "98 + 6 sociasnih: natanko 2 uspeta, 4 dobijo 400 parent_task_id", sociasno.map((x) => x.status));
+    await pool.query("INSERT INTO workspace_tasks (section_id, title, parent_task_id, created_by) SELECT $1, 'p' || g, $2, $3 FROM generate_series(1, 99) g", [IT, MM, ID.ana]);
+    // Deterministicno prepletanje: stranska transakcija drzi FOR UPDATE na glavni; vsi 4 zahtevki se ustavijo (brez zaklepa nadrejene: po preverjeni meji 99 pri vstavljanju,
+    // z zaklepom: ze pri zaklepu nadrejene). Ko jih sprostimo, brez FOR NO KEY UPDATE vsi 4 vstavijo (103 podnalog), z njim se vrstijo in uspe natanko 1.
+    const stran = await stranskaTransakcija("SELECT id FROM workspace_tasks WHERE id = $1 FOR UPDATE", [MM]);
+    const zahtevki = [1, 2, 3, 4].map((i) => nova(IT, ["ana", "bor", "luka", "ana"][i - 1], { title: "Sociasna " + i, parent_task_id: MM }));
+    assert(await pocakajCakajoce(pool, 4), "vsi 4 sociasni zahtevki cakajo na zaklepu (prepletanje vsiljeno)", await cakajoci(pool));
+    await stran.konec(true);
+    const sociasno = await Promise.all(zahtevki);
+    assert(sociasno.filter((x) => x.status === 201).length === 1 && sociasno.filter((x) => x.status === 400 && x.body.field === "parent_task_id").length === 3, "99 + 4 sociasni (vsiljeno prepletanje): natanko 1 uspe, 3 dobijo 400 parent_task_id", sociasno.map((x) => x.status));
     assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE parent_task_id=$1 AND deleted_at IS NULL", [MM])).rows[0].n === 100, "v bazi tocno 100 podnalog");
     r = await nova(IT, "ana", { title: "101.", parent_task_id: MM });
     napaka(r, "101. podnaloga: 400");
@@ -259,6 +275,15 @@ async function api(method, p, token, body) {
     r = await api("GET", "/workspace", Z("admin"));
     assert(r.body.sections.find((s) => s.id === IT).my_open === 0, "admin: my_open 0 brez dodelitev");
 
+    {
+      const adm = (await api("GET", A + "/sections", Z("admin"))).body.sections.find((x) => x.id === IT);
+      const uporab = (await api("GET", "/workspace", Z("admin"))).body.sections.find((x) => x.id === IT);
+      const vBazi = (await pool.query("SELECT status, count(*)::int AS n FROM workspace_tasks WHERE section_id=$1 AND deleted_at IS NULL AND parent_task_id IS NULL GROUP BY status", [IT])).rows;
+      const pricakovano = { todo: 0, doing: 0, review: 0, done: 0 }; for (const x of vBazi) pricakovano[x.status] = x.n;
+      assert(JSON.stringify(adm.counts) === JSON.stringify(uporab.counts) && JSON.stringify(adm.counts) === JSON.stringify(pricakovano), "admin counts steje samo glavne, enako kot GET /workspace", [adm.counts, uporab.counts, pricakovano]);
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE section_id=$1 AND deleted_at IS NULL AND parent_task_id IS NOT NULL", [IT])).rows[0].n > 0, "(predpogoj: v razdelku so podnaloge, ki jih admin NE sme steti)");
+    }
+
     console.log("\n# 10. Kaskadni mehki izbris");
     r = await api("DELETE", `/workspace/tasks/${M}`, Z("bor"));
     assert(r.status === 403 && r.body.error === "forbidden", "clan, ki ni avtor: izbris glavne 403", r.body);
@@ -300,6 +325,36 @@ async function api(method, p, token, body) {
     assert(nb.assignee_user_id === null && nb.created_by === null && nb.parent_task_id === MB && nb.priority === 3, "podnaloga: assignee/created_by NULL, parent in priority ostaneta", nb);
     r = await api("GET", `/workspace/tasks/${MB}`, Z("ana"));
     assert(r.status === 200 && r.body.subtasks.length === 2 && r.body.subtasks[0].created_by.user_id === null && r.body.subtasks[0].assignee === null && r.body.task.created_by.user_id === null, "GET glavne po izbrisu uporabnika: podnaloge brez uporabnika", r.body.subtasks && r.body.subtasks[0]);
+
+    console.log("\n# 12b. Zastoj (40P01): DELETE glavne in DELETE /me hkrati (vrstni red zaklepov nalog po id)");
+    {
+      const imeX = "zastoj";
+      const tokX = zeton(`${imeX}@outly.si`, uuid(50));
+      const idX = (await api("GET", "/me", tokX)).body.id;
+      await dostop(IT, "luka", "lead"); await api("PUT", A + `/sections/${IT}/access`, Z("admin"), { user_id: idX, level: "member" });
+      const ZZ = (await nova(IT, "luka", { title: "Z (zaklep blokira DELETE /me)" })).body.task.id;
+      await pool.query("UPDATE workspace_tasks SET created_by = $1 WHERE id = $2", [idX, ZZ]);
+      const MX = (await api("POST", `/workspace/sections/${IT}/tasks`, tokX, { title: "Glavna avtorja X" })).body.task.id;
+      const SX = (await nova(IT, "ana", { title: "Podnaloga, dodeljena X", parent_task_id: MX, assignee_user_id: idX })).body.task.id;
+      // Z drzi stranska transakcija: DELETE /me obstane na vrstici Z. Stara koda ga je tam ustavila ze z zaklepom podnaloge S (UPDATE assignee), novi vrstni red (po id) ne drzi nicesar.
+      const stran = await stranskaTransakcija("SELECT id FROM workspace_tasks WHERE id = $1 FOR UPDATE", [ZZ]);
+      const izbris = api("DELETE", "/me", tokX, { password: "x" });
+      assert(await pocakajCakajoce(pool, 1), "DELETE /me ceka na zaklepu vrstice Z", await cakajoci(pool));
+      const kontrola = await stranskaTransakcija("SELECT id FROM workspace_tasks WHERE id = $1 FOR UPDATE SKIP LOCKED", [MX]);
+      const MProsta = (await kontrola.c.query("SELECT id FROM workspace_tasks WHERE id = $1 FOR UPDATE SKIP LOCKED", [MX])).rows.length === 1;
+      await kontrola.konec(false);
+      assert(MProsta, "predpogoj prepletanja: DELETE /me ob cakanju ne drzi glavne M (sicer test ne bi bil deterministicen)");
+      let izbrisM = api("DELETE", `/workspace/tasks/${MX}`, Z("luka"));
+      let koncan = false; izbrisM.then(() => { koncan = true; });
+      for (let i = 0; i < 100 && !koncan && (await cakajoci(pool)) < 2; i++) await spi(20);   // stara koda: DELETE M ceka na S (2 cakajoca); nova: koncan
+      await stran.konec(false);
+      const [rizbris, rM] = await Promise.all([izbris, izbrisM]);
+      assert(rM.status === 204, "DELETE glavne ob hkratnem DELETE /me: 204 (ne 500 / 40P01)", rM.status);
+      assert(rizbris.status === 200 || rizbris.status === 204, "DELETE /me ob hkratnem DELETE glavne: uspe (ne 500 / 40P01)", [rizbris.status, rizbris.body]);
+      assert(!/40P01|deadlock/i.test(log), "dnevnik procesa brez zastoja (40P01)", log.split("\n").filter((x) => /40P01|deadlock/i.test(x)).slice(0, 2));
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE id IN ($1, $2) AND deleted_at IS NOT NULL", [MX, SX])).rows[0].n === 2, "glavna in podnaloga mehko izbrisani");
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE assignee_user_id = $1 OR created_by = $1", [idX])).rows[0].n === 0, "po izbrisu racuna nobena naloga ne kaze na X");
+    }
 
     console.log("\n# 13. Zanesljivost: indeksi, samo glavni pool, brez razkritja");
     const ix = (await pool.query("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'workspace_tasks'")).rows;

@@ -1736,6 +1736,8 @@ app.delete("/me", requireAuth, omeji({ kljuc: "delete", najvec: 5, oknoSekund: 3
       // 1b2. Delovni prostor (080, I75): user_id/assignee_user_id/created_by NISO tuji kljuci (brez zaklepa `users`), zato ciscenje ni v kaskadi: dostop se pobrise,
       //      dodelitev in avtorstvo postanejo NULL (»izbrisan uporabnik«); besedilo objav ostane. Vse po indeksih (workspace_*_idx), v isti transakciji kot DELETE FROM users.
       await odjemalec.query("DELETE FROM workspace_access WHERE user_id = $1", [req.user.userId]);
+      // Zaklep vrstic nalog po NARASCAJOCEM id (isti vrstni red kot DELETE /workspace/tasks/:id pri brisanju glavne s podnalogami), sicer hkratni izbris glavne in racuna avtorja/dodeljenega naredi zastoj 40P01.
+      await odjemalec.query("SELECT id FROM workspace_tasks WHERE assignee_user_id = $1 OR created_by = $1 ORDER BY id FOR UPDATE", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_tasks SET assignee_user_id = NULL WHERE assignee_user_id = $1", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_tasks SET created_by = NULL WHERE created_by = $1", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_posts SET user_id = NULL WHERE user_id = $1", [req.user.userId]);

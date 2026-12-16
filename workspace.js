@@ -423,8 +423,11 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const d = await nalogaZDostopom(c, req, id, true);
       if (!d) throw nenajdeno();
       if (!(d.vodja || d.avtor)) throw new NapakaPoti(403, { error: "forbidden", message: "Only the author or a lead can delete this task." });
-      await c.query("UPDATE workspace_tasks SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1", [id]);
       // v2: izbris glavne mehko izbrise tudi njene podnaloge, v ISTI transakciji (delni indeks workspace_tasks_parent_idx; pri podnalogi ni vrstic).
+      // Vrstice nalog se zaklepajo po NARASCAJOCEM id (glavna je ze zaklenjena, njen id je manjsi od id-jev podnalog); isti vrstni red ima DELETE /me (index.js), sicer bi
+      // brisanje glavne in izbris racuna avtorja/dodeljenega hkrati naredila zastoj (40P01 -> 500).
+      await c.query("SELECT id FROM workspace_tasks WHERE parent_task_id = $1 ORDER BY id FOR UPDATE", [id]);
+      await c.query("UPDATE workspace_tasks SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1", [id]);
       await c.query("UPDATE workspace_tasks SET deleted_at = NOW(), updated_at = NOW() WHERE parent_task_id = $1 AND deleted_at IS NULL", [id]);
     });
     return res.status(204).end();
@@ -493,7 +496,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const st = await c.query(
         `SELECT t.section_id, COUNT(*) FILTER (WHERE t.status = 'todo')::int AS todo, COUNT(*) FILTER (WHERE t.status = 'doing')::int AS doing,
                 COUNT(*) FILTER (WHERE t.status = 'review')::int AS review, COUNT(*) FILTER (WHERE t.status = 'done')::int AS done
-           FROM workspace_tasks t WHERE t.deleted_at IS NULL GROUP BY t.section_id`);
+           FROM workspace_tasks t WHERE t.deleted_at IS NULL AND t.parent_task_id IS NULL GROUP BY t.section_id`);
       const stPo = new Map(st.rows.map((x) => [x.section_id, { todo: x.todo, doing: x.doing, review: x.review, done: x.done }]));
       return raz.rows.map((s) => razdelekJson(s, dos.rows.filter((a) => a.section_id === s.id).map(dostopJson), stPo.get(s.id) || { todo: 0, doing: 0, review: 0, done: 0 }));
     });
