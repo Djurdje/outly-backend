@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Vir resnice so migracije v db/migracije/ (poganja jih db/migrate.js ob vsakem
 -- deployu). Ta datoteka je izvoz sheme (pg_dump --schema-only) iz baze, na
--- kateri so bile pognane vse migracije 000–080, in sluzi samo za branje:
+-- kateri so bile pognane vse migracije 000–081, in sluzi samo za branje:
 -- da je struktura vidna na enem mestu in da se baze ne da izgubiti.
 --
 -- Osvezi po vsaki novi migraciji:
@@ -15,7 +15,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict KikLqoLwvWMaoHdVJDKrqkLxYE9FKfZAEHnPwuemDMjLrOa0MQeYpSxotmllyQB
+\restrict X4LZOF7mKtKMFcaDert5Pzwd8TFvf58fiipupu4kW37C6ek6Khf0hnXZp5H5747
 
 -- Dumped from database version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
 -- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
@@ -2587,7 +2587,10 @@ CREATE TABLE public.workspace_tasks (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     done_at timestamp with time zone,
     deleted_at timestamp with time zone,
+    parent_task_id integer,
+    priority smallint DEFAULT 1 NOT NULL,
     CONSTRAINT workspace_tasks_body_check CHECK ((char_length(body) <= 5000)),
+    CONSTRAINT workspace_tasks_priority_check CHECK (((priority >= 0) AND (priority <= 3))),
     CONSTRAINT workspace_tasks_status_check CHECK ((status = ANY (ARRAY['todo'::text, 'doing'::text, 'review'::text, 'done'::text]))),
     CONSTRAINT workspace_tasks_title_check CHECK (((char_length(title) >= 1) AND (char_length(title) <= 200)))
 );
@@ -2598,6 +2601,20 @@ CREATE TABLE public.workspace_tasks (
 --
 
 COMMENT ON TABLE public.workspace_tasks IS 'Delovni prostor (080, I75): naloge; mehko brisanje (deleted_at); assignee_user_id/created_by brez tujega kljuca.';
+
+
+--
+-- Name: COLUMN workspace_tasks.parent_task_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.workspace_tasks.parent_task_id IS 'Delovni prostor v2 (081, I75): NULL = glavna naloga; sicer podnaloga te glavne (ena raven, isti razdelek; preverja koda). Nastavi se samo ob ustvarjanju.';
+
+
+--
+-- Name: COLUMN workspace_tasks.priority; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.workspace_tasks.priority IS 'Delovni prostor v2 (081, I75): 0 low, 1 normal (privzeto), 2 high, 3 urgent; API vrne niz.';
 
 
 --
@@ -4302,6 +4319,20 @@ CREATE INDEX workspace_tasks_created_by_idx ON public.workspace_tasks USING btre
 
 
 --
+-- Name: workspace_tasks_parent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_tasks_parent_idx ON public.workspace_tasks USING btree (parent_task_id) WHERE (parent_task_id IS NOT NULL);
+
+
+--
+-- Name: workspace_tasks_section_priority_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_tasks_section_priority_idx ON public.workspace_tasks USING btree (section_id, priority DESC, due_date, id) WHERE ((parent_task_id IS NULL) AND (deleted_at IS NULL));
+
+
+--
 -- Name: workspace_tasks_section_status_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5015,6 +5046,14 @@ ALTER TABLE ONLY public.workspace_posts
 
 
 --
+-- Name: workspace_tasks workspace_tasks_parent_task_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_tasks
+    ADD CONSTRAINT workspace_tasks_parent_task_id_fkey FOREIGN KEY (parent_task_id) REFERENCES public.workspace_tasks(id);
+
+
+--
 -- Name: workspace_tasks workspace_tasks_section_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5026,5 +5065,5 @@ ALTER TABLE ONLY public.workspace_tasks
 -- PostgreSQL database dump complete
 --
 
-\unrestrict KikLqoLwvWMaoHdVJDKrqkLxYE9FKfZAEHnPwuemDMjLrOa0MQeYpSxotmllyQB
+\unrestrict X4LZOF7mKtKMFcaDert5Pzwd8TFvf58fiipupu4kW37C6ek6Khf0hnXZp5H5747
 
