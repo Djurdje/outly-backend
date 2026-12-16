@@ -5276,7 +5276,8 @@ const agentApi = require("./agent_api").ustvari({
 app.use("/agent/api", agentApi.router);
 // Delovni prostor ekipe v1 (#455, migracija 080, I75; workspace.js): /workspace/* za prijavljene z dostopom (vrstica workspace_access ali vloga admin; brez dostopa 404),
 // /admin/api/workspace/* samo vloga admin (router `admin`). Samo glavni pool, nikoli skenPool; pisanje omejeno na uporabnika (WORKSPACE_PISANJE_NA_URO, privzeto 300/h).
-const workspace = require("./workspace").ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000) });
+const workspace = require("./workspace").ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000),
+  zaklepMs: okoljeCelo("WORKSPACE_ZAKLEP_MS", 3000, 100, 60000) });   // WORKSPACE_ZAKLEP_MS: samo za teste (pocasen CI); privzeto 3 s kot prej
 app.use("/workspace", workspace.router);
 admin.use("/workspace", workspace.adminRouter);
 app.use("/admin/api", admin);

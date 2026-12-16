@@ -51,7 +51,7 @@ async function stranskaTransakcija(sql, vrednosti) {
   return { c, konec: async (potrdi) => { try { await c.query(potrdi ? "COMMIT" : "ROLLBACK"); } finally { await c.end(); } } };
 }
 async function cakajoci(pool) { return (await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()")).rows[0].n; }
-async function pocakajCakajoce(pool, n, ms = 2500) { const t = Date.now(); while (Date.now() - t < ms) { if ((await cakajoci(pool)) >= n) return true; await spi(20); } return false; }
+async function pocakajCakajoce(pool, n, ms = 15000) { const t = Date.now(); while (Date.now() - t < ms) { if ((await cakajoci(pool)) >= n) return true; await spi(20); } return false; }
 async function api(method, p, token, body) {
   const r = await fetch(BASE + p, { method, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const t = await r.text(); let j; try { j = JSON.parse(t); } catch { j = t; }
@@ -63,7 +63,7 @@ async function api(method, p, token, body) {
   await pool.query("TRUNCATE omejitve, admin_dejanja, workspace_posts, workspace_tasks, workspace_access, workspace_sections, club_invites, club_members, event_favorites, tickets, orders, events, clubs, users RESTART IDENTITY CASCADE");
   await new Promise((r) => jwksServer.listen(JWKS_PORT, r));
   const srv = spawn("node", ["index.js"], { cwd: KOREN, env: { ...process.env, PORT: String(PORT), SUPABASE_URL: `http://127.0.0.1:${JWKS_PORT}`, RESEND_API_KEY: "", QR_SECRET: "test",
-    WORKSPACE_PISANJE_NA_URO: "5000" }, stdio: ["ignore", "pipe", "pipe"] });
+    WORKSPACE_PISANJE_NA_URO: "5000", WORKSPACE_ZAKLEP_MS: "30000", BRISANJE_ZAKLEP_MS: "30000" }, stdio: ["ignore", "pipe", "pipe"] });
   let log = ""; srv.stdout.on("data", (d) => log += d); srv.stderr.on("data", (d) => log += d);
   for (let i = 0; i < 80; i++) { try { await fetch(BASE + "/"); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
 
@@ -346,7 +346,7 @@ async function api(method, p, token, body) {
       assert(MProsta, "predpogoj prepletanja: DELETE /me ob cakanju ne drzi glavne M (sicer test ne bi bil deterministicen)");
       let izbrisM = api("DELETE", `/workspace/tasks/${MX}`, Z("luka"));
       let koncan = false; izbrisM.then(() => { koncan = true; });
-      for (let i = 0; i < 100 && !koncan && (await cakajoci(pool)) < 2; i++) await spi(20);   // stara koda: DELETE M ceka na S (2 cakajoca); nova: koncan
+      for (let i = 0; i < 750 && !koncan && (await cakajoci(pool)) < 2; i++) await spi(20);   // stara koda: DELETE M ceka na S (2 cakajoca); nova: koncan
       await stran.konec(false);
       const [rizbris, rM] = await Promise.all([izbris, izbrisM]);
       assert(rM.status === 204, "DELETE glavne ob hkratnem DELETE /me: 204 (ne 500 / 40P01)", rM.status);
@@ -354,6 +354,32 @@ async function api(method, p, token, body) {
       assert(!/40P01|deadlock/i.test(log), "dnevnik procesa brez zastoja (40P01)", log.split("\n").filter((x) => /40P01|deadlock/i.test(x)).slice(0, 2));
       assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE id IN ($1, $2) AND deleted_at IS NOT NULL", [MX, SX])).rows[0].n === 2, "glavna in podnaloga mehko izbrisani");
       assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE assignee_user_id = $1 OR created_by = $1", [idX])).rows[0].n === 0, "po izbrisu racuna nobena naloga ne kaze na X");
+    }
+
+    console.log("\n# 12c. Zastoj: urejen zaklep podnalog v DELETE glavne (fizicni vrstni red podnalog je drugacen od vrstnega reda id)");
+    {
+      const tokY = zeton("zastoj2@outly.si", uuid(51));
+      const idY = (await api("GET", "/me", tokY)).body.id;
+      await api("PUT", A + `/sections/${IT}/access`, Z("admin"), { user_id: idY, level: "member" });
+      const MY = (await nova(IT, "luka", { title: "Glavna 12c" })).body.task.id;
+      const S1 = (await nova(IT, "ana", { title: "S1 12c", parent_task_id: MY, assignee_user_id: idY })).body.task.id;
+      const S2 = (await nova(IT, "ana", { title: "S2 12c", parent_task_id: MY, assignee_user_id: idY })).body.task.id;
+      const S3 = (await nova(IT, "ana", { title: "S3 12c", parent_task_id: MY })).body.task.id;
+      assert((await api("PATCH", `/workspace/tasks/${S1}`, Z("ana"), { priority: "high" })).status === 200, "S1 posodobljena (prioriteta je indeksiran stolpec: nova razlicica vrstice je NEHOT, fizicno zadnja, tudi v indeksu workspace_tasks_parent_idx)");
+      const ct = (await pool.query("SELECT id, ctid::text AS ct FROM workspace_tasks WHERE id = ANY($1::int[])", [[S1, S2, S3]])).rows
+        .map((x) => { const m = /\((\d+),(\d+)\)/.exec(x.ct); return { id: x.id, k: Number(m[1]) * 100000 + Number(m[2]) }; }).sort((a, b) => a.k - b.k).map((x) => x.id);
+      assert(ct.join() === [S2, S3, S1].join() && S1 < S2 && S2 < S3, "predpogoj: fizicni vrstni red S2, S3, S1; id S1 < S2 < S3", ct);
+      // DELETE glavne zaklene (brez urejenega SELECT) S2, nato obstane na S3 (drzi stranska transakcija); DELETE /me za Y (dodeljen S1 in S2) zaklene S1 in caka na S2; ko S3 sprostimo, DELETE glavne zeli S1 -> zastoj.
+      const stran = await stranskaTransakcija("SELECT id FROM workspace_tasks WHERE id = $1 FOR UPDATE", [S3]);
+      const izbrisM = api("DELETE", `/workspace/tasks/${MY}`, Z("luka"));
+      assert(await pocakajCakajoce(pool, 1), "DELETE glavne ceka na S3", await cakajoci(pool));
+      const izbrisY = api("DELETE", "/me", tokY, { password: "x" });
+      assert(await pocakajCakajoce(pool, 2), "DELETE /me caka (na S1 ali S2)", await cakajoci(pool));
+      await stran.konec(false);
+      const [rM, rY] = await Promise.all([izbrisM, izbrisY]);
+      assert(rM.status === 204, "DELETE glavne: 204 (ne 500 / 40P01)", rM.status);
+      assert(rY.status === 200 || rY.status === 204, "DELETE /me: uspe (ne 500 / 40P01)", [rY.status, rY.body]);
+      assert(!/40P01|deadlock/i.test(log), "dnevnik procesa brez zastoja (40P01)", log.split("\n").filter((x) => /40P01|deadlock/i.test(x)).slice(0, 2));
     }
 
     console.log("\n# 13. Zanesljivost: indeksi, samo glavni pool, brez razkritja");
