@@ -1,6 +1,6 @@
 ---
 name: preverjanje-produkcije
-description: Preverjanje produkcije po merge-u v main (Render deploy backenda, Cloudflare Pages za outly.si, TestFlight za iOS) iz oblacne seje: Render MCP, GitHub Actions in (kadar ga mreza okolja dovoli) neposreden curl na produkcijo. Uporabi po vsakem merge-u, ki gre v produkcijo, in ko sumis izpad.
+description: Preverjanje produkcije po merge-u v main (Render deploy backenda, Cloudflare Pages za outly.si, TestFlight za iOS) iz oblacne seje - Render MCP, GitHub Actions in (kadar ga mreza okolja dovoli) neposreden curl na produkcijo. Uporabi po vsakem merge-u, ki gre v produkcijo, in ko sumis izpad.
 ---
 # Preverjanje produkcije po deployu
 
@@ -31,8 +31,10 @@ z neveljavnim naslovom -> `"invalid"`, odvzeta funkcija -> 401 `42501`). Postope
 2. **Migracija** (ce je PR imel novo `db/migracije/NNN_*.sql`) — `mcp__Render__list_logs`, `resource:
    ["srv-d5fuiovgi27c73e4boq0"]`, `text: ["*NNN*"]`, `startTime` = cas merge-a. Pricakuj `→ NNN_ime.sql ... v redu (x ms)`.
 3. **5xx po deployu** — `list_logs` z `statusCode: ["5*"]`, `startTime` = cas `finishedAt` deploya. Pricakuj prazno.
-4. **Nadzor produkcije** — sele **ko je deploy live** (2. 10. je tekel 5 s pred preklopom in preveril staro razlicico):
-   `mcp__github__actions_run_trigger` `run_workflow`, `workflow_id: nadzor.yml`, `ref: main`, `inputs: {"test":"false"}`;
+4. **Workflow `Po deployu`** (`po-deployu.yml`) se po vsakem merge-u v main zazene sam in v 2-10 min pove, ali `/healthz` vraca pravi commit
+   in ali osnovne poti delajo. Zelen na merge SHA = tocki 1 in osnovne poti so potrjene; rdec = odpre Issue `agent`, ukrepaj takoj.
+5. **Nadzor produkcije** — sele **ko je deploy live** (2. 10. je tekel 5 s pred preklopom in preveril staro razlicico):
+   (z `gh api` ali MCP, skill `pr-prek-rest-api` v outly-hq) `mcp__github__actions_run_trigger` `run_workflow`, `workflow_id: nadzor.yml`, `ref: main`, `inputs: {"test":"false"}`;
    cez ~30 s `actions_list` `list_workflow_runs` (`resource_id: nadzor.yml`, `workflow_runs_filter: {"event":"workflow_dispatch"}`,
    `perPage: 1`) → `conclusion: success` in `head_sha` = merge SHA. Preveri `/clubs` 200, `/events` 200, `/admin/` 200,
    `/me/invites` 401, `outly.si` 200, `/terms` 200, Supabase health 200.
@@ -40,8 +42,19 @@ z neveljavnim naslovom -> `"invalid"`, odvzeta funkcija -> 401 `42501`). Postope
 
 ## Splet (Cloudflare Pages, ~1 min, CDN do 10 min)
 
-Nadzor produkcije (zgoraj) preveri `outly.si` in `/terms`. Za spremenjene strani `/app`: nova razlicica se ne vidi iz
-seje; v porocilo napisi, kaj naj Martin odpre na telefonu. Ce je kaj narobe: takoj revert PR + merge.
+Nadzor produkcije (zgoraj) preveri `outly.si` in `/terms`. **Koda 200 ne dokaze nove razlicice:** brez `404.html` Cloudflare
+za neznano pot vrne korenski `index.html` (200, `text/html`), CDN pa do ~10 min streze staro. Ce je izhod (izmeri zgoraj),
+preveri **vsebino** spremenjene datoteke:
+
+```bash
+# niz, ki ga je PR dodal (ime funkcije, besedilo, RAZLICICA v sw.js) + vrsta vsebine
+curl -sS -m 20 -D - "https://outly.si/webapp/js/<datoteka>.js?x=$RANDOM" -o "$SCRATCH/f" | grep -i '^content-type'
+grep -c '<niz iz PR-ja>' "$SCRATCH/f"     # 0 = se stara ali napacna pot; ponovi cez 30-60 s
+```
+Slike/JS: `content-type` mora biti `image/*` oz. `javascript`, ne `text/html`. Za `/app` po potrebi se ziv Chromium
+(skill `headless-preverjanje-strani`, samo branje). Brez izhoda: v porocilo napisi, kaj naj Martin odpre na telefonu.
+Vir: `docs/INCIDENTI.md` 6. 11. (slike `content_type`), 14. 11. (curl `oauth.js`), `outly-hq/docs/UCENJE.md` 4. 12.
+Ce je kaj narobe: takoj revert PR + merge.
 
 ## iOS (TestFlight, ~8-10 min)
 

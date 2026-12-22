@@ -1,15 +1,15 @@
 // Headless preverjanje strani outly.si: stub samo *.supabase.co + backend (supabase-js in fonti so lokalni),
 // konzola brez napak, brez vodoravnega overflowa, mobilna sirina 393 (iPhone 14 Pro) in namizje 1280, posnetki.
-// Uporaba: node preveri_stran.js [pot=/index.html] [selektor_za_posnetek=body]
+// Uporaba: node preveri_stran.js [pot=/about.html] [selektor_za_posnetek=body]
 const { chromium } = require('playwright');
 const fs = require('fs');
-const POT = process.argv[2] || '/index.html', SEL = process.argv[3] || 'body';
+const POT = process.argv[2] || '/about.html', SEL = process.argv[3] || 'body';
 const OUT = __dirname + '/shots';
 fs.mkdirSync(OUT, { recursive: true });
 
 (async () => {
-  // Pot do Chromiuma: ls -d /opt/pw-browsers/chromium-*/chrome-linux/chrome (nikoli `playwright install`).
-  const browser = await chromium.launch({ executablePath: '/opt/pw-browsers/chromium-1194/chrome-linux/chrome' });
+  // Prednamescen Playwright najde svoj Chromium sam (nikoli `playwright install`).
+  const browser = await chromium.launch();
   const problems = [];
   for (const [name, vp] of [['mobile', { width: 393, height: 852 }], ['desktop', { width: 1280, height: 900 }]]) {
     const ctx = await browser.newContext({ viewport: vp, deviceScaleFactor: 2, isMobile: name === 'mobile' });
@@ -21,6 +21,8 @@ fs.mkdirSync(OUT, { recursive: true });
     await page.route(/^https?:\/\/(?!127\.0\.0\.1)/, route => {
       const u = route.request().url();
       if (u.includes('supabase.co')) return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+      // Javna pot, ki jo landing bere brez prijave (kmalu.js): prazen seznam; 401 bi bil lazna napaka v konzoli.
+      if (u.includes('onrender') && new URL(u).pathname === '/coming-soon') return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
       if (u.includes('onrender')) return route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"stub"}' });
       problems.push(`[${name}] nepricakovan zunanji vir: ${u}`);
       return route.abort();
