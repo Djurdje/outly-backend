@@ -16,14 +16,15 @@ Skupni možgani projekta (preberi, preden karkoli spremeniš):
 - Veja `main` = produkcija. Render ima vklopljen auto-deploy: **vsak merge v main je v ~60 s živ**
   (`npm run migrate && npm start`, migracije tečejo ob vsakem deployu).
 - Zato: **nikoli ne potiskaj neposredno v main.** Delaj na veji, odpri PR, počakaj na zelen workflow `Testi`
-  in **PR sam mergaj** (PR mergaj s squash (GitHub MCP orodje merge_pull_request; gh CLI v oblaku ni) in pobrisi vejo, ali `--auto`, da se merge zgodi ob zelenem CI; **PR z `db/migracije/**` NIKOLI z `--auto`**: tik pred merge-om znova požene (Re-run) `Zascita`, ki migracijo zavrne v oknu dogodka, od začetka −3 h do konca (ali začetek +12 h) +1 h, preskok samo z Martinovo oznako `migracija-med-dogodkom`). Zaščita veje
+  in **PR sam mergaj** (squash prek GitHub API: `gh api -X PUT …/pulls/<n>/merge` ali MCP `merge_pull_request`, kar v seji dela; `gh pr` ne dela; veja se pobriše sama), ali z auto-merge, da se merge zgodi ob zelenem CI; **PR z `db/migracije/**` NIKOLI z auto-merge**: tik pred merge-om znova požene (Re-run) `Zascita`, ki migracijo zavrne v oknu dogodka, od začetka −3 h do konca (ali začetek +12 h) +1 h, preskok samo z Martinovo oznako `migracija-med-dogodkom`). Zaščita veje
   vsiljuje PR + zelen CI; človeka vmes ni – od Martinovega ukaza do produkcije gre samodejno (odločeno 16. 9. 2026).
 - **Po merge-u počakaj na deploy (~60–90 s) in preveri produkcijo** (spodaj). Če pade, takoj odpri popravek ali revert PR.
 - Edina izjema, kjer NE mergaš brez Martinovega DA: migracija, ki briše ali spreminja obstoječe produkcijske podatke
   (DROP, DELETE, UPDATE na podatkih, sprememba tipa stolpca s podatki). Tako migracijo pripravi, testiraj, odpri PR in počakaj.
 - **Oznaka `odobril-martin`** (workflow `Zascita`, `.github/workflows/zascita.yml`): PR, ki spreminja
   `.github/workflows/**`, `CLAUDE.md`, `.claude/**`, `db/migracije/**` ali plačilno/dostopno logiko
-  (`requireRole`, `requireClub`, `orders`, `tickets`, `stripe` v `.js`/`.sql`), **pade brez te oznake**.
+  (`requireRole`, `requireClub`, `stripe`, `PROVIZIJA`, `application_fee`, `QR_SECRET`, podpis/preverba QR, rezervacija zaloge; točen seznam je
+  `VZOREC` v workflowu), **pade brez te oznake**.
   Oznako doda **Martin**; agent si je ne sme dodati sam — s tem bi izklopil lastni alarm. Če je PR rdeč zaradi tega,
   ni kaj popravljati: povej Martinu, kaj v PR-ju je občutljivo, in počakaj.
   (Workflow teče kot `pull_request_target`, torej se vedno izvede različica z `main` — PR te preverbe ne more izklopiti.)
@@ -37,22 +38,31 @@ Skupni možgani projekta (preberi, preden karkoli spremeniš):
 ## Struktura
 
 ```
-index.js            ves API (en proces; poti, middleware requireAuth/requireRole/requireClub)
+index.js            glavni del API-ja (en proces; poti, middleware requireAuth/requireRole/requireClub); posamezna področja so v
+                    svojih modulih v korenu, ki jih index.js priključi:
+  placila_stripe.js, vracila_stripe.js, uskladitev_stripe.js, racuni.js, pavza_prodaje.js   plačila, vračila, dnevna uskladitev, davčni računi
+  sken_okno.js, sken_opozorilo.js, vstopnica_priloge.js, mail_karta.js                       sken in vstopnice
+  agent_api.js, agent_predlogi.js, admin_*.js, samodejna_objava.js                            admin panel in dostop za agenta
+  workspace.js                                                                                Delovni prostor (ekipa.outly.si)
+  push_apns.js, apple_preklic.js, delavci.js, baza_disk.js, sentry.js                         obvestila, Apple, delavci v ozadju, nadzor
+                    Kaj dela modul, piše na vrhu datoteke. Podatki v kodi: `podatki/`; roki: `_orodja/roki.json`.
 admin/               admin panel v več datotekah, brez ogrodja in brez gradnje: `index.html` (lupina, prijava prek Supabase) + `*.js` moduli + `*.css`
 db/migrate.js       zaganjalnik migracij (evidenca schema_migrations, odtis datoteke, advisory lock)
-db/migracije/       NNN_ime.sql — 000…015; VSAKA sprememba sheme je nova oštevilčena migracija
+db/migracije/       NNN_ime.sql (zadnja številka: `ls db/migracije | tail`); VSAKA sprememba sheme je nova oštevilčena migracija
 db/VSE_MIGRACIJE.sql združen izpis vseh migracij (blok brez BEGIN/COMMIT + sha256[:16] odtis)
 db/schema.sql       izvoz sheme (pg_dump) po zadnji migraciji — mora slediti
 _testi/             testne skripte (vsaka dvigne svoj JWKS + backend na svojem portu)
 docs/               skupni mozgani: DECISIONS, STATE, ARCHITECTURE (+ invariante), INCIDENTI
-.github/workflows/  Testi (PR + main), Nadzor produkcije (vsakih 15 min + Healthchecks ping), Zascita (oznaka odobril-martin)
+.github/workflows/  testi (PR + main), zascita (oznaka odobril-martin), po-deployu (po vsakem merge-u: ali teče pravi commit),
+                    nadzor (na 15 min + Healthchecks ping), kopija in obnova-preizkus (varnostne kopije), roki (tedensko),
+                    stres in preverba-xss-kopija (ročno/občasno)
 .github/pull_request_template.md   kontrolni seznam pred merge-om
 .env.example        vse okoljske spremenljivke z razlago; prave vrednosti so samo na Renderju
 ```
 
 ## Trda pravila
 
-Pravila, ki jih danes drži test (I1–I10 v `docs/ARCHITECTURE.md`, razdelek »Poslovne invariante«), so tu samo
+Pravila, ki jih danes drži test (`docs/ARCHITECTURE.md`, razdelek »Poslovne invariante«, I1 naprej), so tu samo
 kot sklic — merodajen je test, ne ta seznam. Če spreminjaš kaj, kar se dotakne invariante, najprej preberi njeno vrstico.
 
 1. **Živa baza je dosegljiva SAMO prek migracij.** Nikoli ne sprejmi `DATABASE_URL` produkcije.
@@ -112,21 +122,22 @@ Skill je zapisan postopek, ki ga agent sicer vsakič znova odkriva. **Pravilo: k
 drugič, to zapiši kot skill** — prvič je delo, drugič je vzorec.
 
 - Ena mapa na skill: `.claude/skills/<ime>/SKILL.md`, v njej kratek opis, kdaj se uporabi, in koraki.
-- Kandidati: postavitev lokalnega PostgreSQL-a za teste, preverjanje produkcije po deployu, priprava nove migracije,
-  headless preverjanje strani, branje Figme brez MCP kvote.
+- Že obstajajo: `preverjanje-produkcije`, `podatkovna-migracija`, `obnova-baze`, `headless-preverjanje-strani` (tu); postopki menedžerja
+  (`pr-prek-rest-api`, `pregled-pr`, `predaja-podagentu`, `vzporedni-agenti`, `preverba-stripa` …) so v `outly-hq`.
+- Kandidata: postavitev lokalnega PostgreSQL-a za teste, branje Figme brez MCP kvote.
 - Skill je postopek, ne odločitev in ne past. Odločitev gre v `DECISIONS.md`, past v `STATE.md`, incident v `INCIDENTI.md`.
 - Skilli in `CLAUDE.md` so pod zaščito `odobril-martin` (pot `.claude/**`) — spremembe gredo skozi Martina.
 
 ## Spremembe API-ja so samo dodajanje
 
 Backend streže iOS aplikacijo, ki je pri uporabnikih **na telefonih** in se ne posodobi takrat, ko se posodobi backend
-(TestFlight build, Apple pregled, uporabnik mora namestiti). Zato:
+(aplikacija je v App Storu od 29. 10. 2026: Apple pregled, nato mora uporabnik posodobiti sam). Zato:
 
 - **Dodajanje polja ali poti je prosto.** Nova polja v odgovorih star odjemalec preprosto spregleda.
 - **Brisanje ali preimenovanje polja podre aplikacijo v rokah uporabnika.** Če je res nujno:
   1. zapiši v `docs/STATE.md` (kaj, od kdaj, kaj pade),
   2. **obvesti agenta iOS in agenta spletne strani** — v opisu PR-ja, z imenom polja in nadomestilom,
-  3. staro polje pusti živeti vsaj en TestFlight cikel, šele nato ga odstrani.
+  3. staro polje pusti živeti, dokler je v App Storu ali v rabi različica, ki ga bere (TestFlight cikel ne zadošča več), šele nato ga odstrani.
 - Isto velja za spremembo tipa ali pomena polja (npr. iz števila v niz) — to je brisanje z drugim imenom.
 - Na drugi strani: nova polja v iOS modelih vedno s privzeto vrednostjo, da star backend ne podre dekodiranja.
 
