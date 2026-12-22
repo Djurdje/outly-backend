@@ -361,6 +361,8 @@ async function api(method, p, token, body) {
       const tokY = zeton("zastoj2@outly.si", uuid(51));
       const idY = (await api("GET", "/me", tokY)).body.id;
       await api("PUT", A + `/sections/${IT}/access`, Z("admin"), { user_id: idY, level: "member" });
+      // Predpogoj spodaj rabi, da gredo nove vrstice na konec tabele. Mesta mrtvih razlicic sprosti ze branje strani (tudi obvestila po commitu, 082), zato tabelo prej strnemo.
+      await pool.query("VACUUM FULL workspace_tasks");
       const MY = (await nova(IT, "luka", { title: "Glavna 12c" })).body.task.id;
       const S1 = (await nova(IT, "ana", { title: "S1 12c", parent_task_id: MY, assignee_user_id: idY })).body.task.id;
       const S2 = (await nova(IT, "ana", { title: "S2 12c", parent_task_id: MY, assignee_user_id: idY })).body.task.id;

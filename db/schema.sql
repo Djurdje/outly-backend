@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Vir resnice so migracije v db/migracije/ (poganja jih db/migrate.js ob vsakem
 -- deployu). Ta datoteka je izvoz sheme (pg_dump --schema-only) iz baze, na
--- kateri so bile pognane vse migracije 000–081, in sluzi samo za branje:
+-- kateri so bile pognane vse migracije 000–082, in sluzi samo za branje:
 -- da je struktura vidna na enem mestu in da se baze ne da izgubiti.
 --
 -- Osvezi po vsaki novi migraciji:
@@ -15,10 +15,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict X4LZOF7mKtKMFcaDert5Pzwd8TFvf58fiipupu4kW37C6ek6Khf0hnXZp5H5747
+\restrict VAuRPfmQCei3YkLIaWSVIIEd4xYgdZnu3qCDjFy6tq7zR6xWBVpcVgm7MdQoSga
 
--- Dumped from database version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
--- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
+-- Dumped from database version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
+-- Dumped by pg_dump version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -2478,6 +2478,52 @@ COMMENT ON TABLE public.workspace_access IS 'Delovni prostor (080, I75): dostop 
 
 
 --
+-- Name: workspace_notifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_notifications (
+    id integer NOT NULL,
+    user_id integer NOT NULL,
+    kind text NOT NULL,
+    task_id integer NOT NULL,
+    post_id integer,
+    actor_user_id integer,
+    due_date date,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    read_at timestamp with time zone,
+    CONSTRAINT workspace_notifications_due_chk CHECK (((kind = 'due'::text) = (due_date IS NOT NULL))),
+    CONSTRAINT workspace_notifications_kind_check CHECK ((kind = ANY (ARRAY['assigned'::text, 'comment'::text, 'submission'::text, 'note'::text, 'review'::text, 'due'::text])))
+);
+
+
+--
+-- Name: TABLE workspace_notifications; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_notifications IS 'Delovni prostor (082, I76): zvoncek ekipe; brez besedila in brez tujega kljuca na users. Starejse od 90 dni pobrise delavec.';
+
+
+--
+-- Name: workspace_notifications_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_notifications_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_notifications_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_notifications_id_seq OWNED BY public.workspace_notifications.id;
+
+
+--
 -- Name: workspace_posts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2522,6 +2568,51 @@ CREATE SEQUENCE public.workspace_posts_id_seq
 --
 
 ALTER SEQUENCE public.workspace_posts_id_seq OWNED BY public.workspace_posts.id;
+
+
+--
+-- Name: workspace_push_subscriptions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_push_subscriptions (
+    id integer NOT NULL,
+    user_id integer NOT NULL,
+    endpoint text NOT NULL,
+    p256dh text NOT NULL,
+    auth text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workspace_push_subscriptions_auth_check CHECK ((char_length(auth) = 22)),
+    CONSTRAINT workspace_push_subscriptions_endpoint_check CHECK (((char_length(endpoint) >= 10) AND (char_length(endpoint) <= 1000))),
+    CONSTRAINT workspace_push_subscriptions_p256dh_check CHECK ((char_length(p256dh) = 87))
+);
+
+
+--
+-- Name: TABLE workspace_push_subscriptions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_push_subscriptions IS 'Delovni prostor (082, I76): naprave za Web Push. endpoint je skrivnost (ne v dnevnik, ne v odgovor).';
+
+
+--
+-- Name: workspace_push_subscriptions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_push_subscriptions_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_push_subscriptions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_push_subscriptions_id_seq OWNED BY public.workspace_push_subscriptions.id;
 
 
 --
@@ -2813,10 +2904,24 @@ ALTER TABLE ONLY public.vracila ALTER COLUMN id SET DEFAULT nextval('public.vrac
 
 
 --
+-- Name: workspace_notifications id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_notifications ALTER COLUMN id SET DEFAULT nextval('public.workspace_notifications_id_seq'::regclass);
+
+
+--
 -- Name: workspace_posts id; Type: DEFAULT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.workspace_posts ALTER COLUMN id SET DEFAULT nextval('public.workspace_posts_id_seq'::regclass);
+
+
+--
+-- Name: workspace_push_subscriptions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_push_subscriptions ALTER COLUMN id SET DEFAULT nextval('public.workspace_push_subscriptions_id_seq'::regclass);
 
 
 --
@@ -3266,11 +3371,35 @@ ALTER TABLE ONLY public.workspace_access
 
 
 --
+-- Name: workspace_notifications workspace_notifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_notifications
+    ADD CONSTRAINT workspace_notifications_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: workspace_posts workspace_posts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.workspace_posts
     ADD CONSTRAINT workspace_posts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workspace_push_subscriptions workspace_push_subscriptions_endpoint_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_push_subscriptions
+    ADD CONSTRAINT workspace_push_subscriptions_endpoint_key UNIQUE (endpoint);
+
+
+--
+-- Name: workspace_push_subscriptions workspace_push_subscriptions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_push_subscriptions
+    ADD CONSTRAINT workspace_push_subscriptions_pkey PRIMARY KEY (id);
 
 
 --
@@ -4277,6 +4406,41 @@ CREATE INDEX workspace_access_user_idx ON public.workspace_access USING btree (u
 
 
 --
+-- Name: workspace_notifications_actor_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_notifications_actor_idx ON public.workspace_notifications USING btree (actor_user_id) WHERE (actor_user_id IS NOT NULL);
+
+
+--
+-- Name: workspace_notifications_due_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX workspace_notifications_due_uq ON public.workspace_notifications USING btree (task_id, user_id, due_date) WHERE (kind = 'due'::text);
+
+
+--
+-- Name: workspace_notifications_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_notifications_post_idx ON public.workspace_notifications USING btree (post_id) WHERE (post_id IS NOT NULL);
+
+
+--
+-- Name: workspace_notifications_task_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_notifications_task_idx ON public.workspace_notifications USING btree (task_id);
+
+
+--
+-- Name: workspace_notifications_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_notifications_user_idx ON public.workspace_notifications USING btree (user_id, id DESC);
+
+
+--
 -- Name: workspace_posts_meta_from_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4305,6 +4469,13 @@ CREATE INDEX workspace_posts_user_idx ON public.workspace_posts USING btree (use
 
 
 --
+-- Name: workspace_push_subscriptions_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_push_subscriptions_user_idx ON public.workspace_push_subscriptions USING btree (user_id);
+
+
+--
 -- Name: workspace_tasks_assignee_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4316,6 +4487,13 @@ CREATE INDEX workspace_tasks_assignee_idx ON public.workspace_tasks USING btree 
 --
 
 CREATE INDEX workspace_tasks_created_by_idx ON public.workspace_tasks USING btree (created_by) WHERE (created_by IS NOT NULL);
+
+
+--
+-- Name: workspace_tasks_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_tasks_due_idx ON public.workspace_tasks USING btree (due_date) WHERE ((due_date IS NOT NULL) AND (status <> 'done'::text) AND (deleted_at IS NULL));
 
 
 --
@@ -5038,6 +5216,22 @@ ALTER TABLE ONLY public.workspace_access
 
 
 --
+-- Name: workspace_notifications workspace_notifications_post_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_notifications
+    ADD CONSTRAINT workspace_notifications_post_id_fkey FOREIGN KEY (post_id) REFERENCES public.workspace_posts(id);
+
+
+--
+-- Name: workspace_notifications workspace_notifications_task_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_notifications
+    ADD CONSTRAINT workspace_notifications_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.workspace_tasks(id);
+
+
+--
 -- Name: workspace_posts workspace_posts_task_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5065,5 +5259,5 @@ ALTER TABLE ONLY public.workspace_tasks
 -- PostgreSQL database dump complete
 --
 
-\unrestrict X4LZOF7mKtKMFcaDert5Pzwd8TFvf58fiipupu4kW37C6ek6Khf0hnXZp5H5747
+\unrestrict VAuRPfmQCei3YkLIaWSVIIEd4xYgdZnu3qCDjFy6tq7zR6xWBVpcVgm7MdQoSga
 
