@@ -85,7 +85,7 @@ const pushServer = http.createServer((req, res) => {
   assert(await ustvariWebPush({ log: tih }).poslji({ endpoint: "https://fcm.googleapis.com/x" }, {}) === "napaka", "izklopljen: poslji ne vrze");
   for (const u of ["https://fcm.googleapis.com/fcm/send/a", "https://web.push.apple.com/Qabc", "https://updates.push.services.mozilla.com/wpush/v2/x", "https://wns2-par02p.notify.windows.com/w/?token=a"]) assert(veljavenEndpoint(u) === u, "dovoljen " + new URL(u).hostname);
   for (const u of ["http://fcm.googleapis.com/x", "https://fcm.googleapis.com:8443/x", "https://fcm.googleapis.com.zli.si/x", "https://zlipush.apple.com/x", "https://169.254.169.254/x", "https://localhost/x", "https://a:b@fcm.googleapis.com/x",
-    "https://zli.si/.push.apple.com", "file:///etc/passwd", IZVOR + "/x", "https://fcm.googleapis.com/" + "a".repeat(1000), "", null, 5, {}]) assert(veljavenEndpoint(u) === null, "zavrnjen " + String(u).slice(0, 50));
+    "https://zli.si/.push.apple.com", "file:///etc/passwd", "https://web.push.apple.com/x#", "https://web.push.apple.com/x?", IZVOR + "/x", "https://fcm.googleapis.com/" + "a".repeat(1000), "", null, 5, {}]) assert(veljavenEndpoint(u) === null, "zavrnjen " + String(u).slice(0, 50));
   assert(veljavenEndpoint("http://10.0.0.1:80/x", "http://10.0.0.1:80") === "http://10.0.0.1/x" || ustvariWebPush({ skrivnost: SKRIVNOST, testniIzvor: "http://10.0.0.1:80", log: tih }).veljavenEndpoint("http://10.0.0.1:80/x") === null, "testni izvor je samo 127.0.0.1");
   assert(ustvariWebPush({ skrivnost: SKRIVNOST, testniIzvor: "https://zli.si", log: tih }).veljavenEndpoint("https://zli.si/x") === null, "testni izvor izven 127.0.0.1 se prezre");
   const dobra = naprava("x").telo.keys;
@@ -110,6 +110,8 @@ const pushServer = http.createServer((req, res) => {
     for (const [s, u, l] of [[S, "luka", "lead"], [S, "ana", "member"], [S, "bor", "member"], [S, "cene", "member"], [S2, "ana", "member"]]) await pool.query("INSERT INTO workspace_access (section_id, user_id, level) VALUES ($1,$2,$3)", [s, ID[u], l]);
     const zvonec = async (k) => (await api("GET", "/workspace/notifications", T[k])).body;
     const vrstic = async () => (await pool.query("SELECT COUNT(*)::int AS n FROM workspace_notifications")).rows[0].n;
+    // Obvestilo z dolocenim naslovom (ne prvo, ki pride: prejsnje je lahko se na poti).
+    const cakajPush = (nap, naslov) => pocakaj(() => prejeto.find((x) => x.ime === nap.ime && nap.odpri(x.telo).title === naslov));
     const novaNaloga = async (kdo, b, s = S) => (await api("POST", `/workspace/sections/${s}/tasks`, T[kdo], b)).body.task;
 
     console.log("\n# 2. Avtentikacija in validacija");
@@ -140,7 +142,7 @@ const pushServer = http.createServer((req, res) => {
     console.log("\n# 4. Kdo dobi kaj");
     prejeto.length = 0;
     const N = await novaNaloga("luka", { title: "Plakat za petek", assignee_user_id: ID.ana, due_date: "2030-01-10" });
-    p = await pocakaj(() => prejeto.find((x) => x.ime === "ana"));
+    p = await cakajPush(A, "Nova naloga zate");
     let o = A.odpri(p.telo);
     assert(o.title === "Nova naloga zate" && o.body === "@luka: Plakat za petek" && o.task_id === N.id && o.unread === 1, "dodelitev ob ustvarjanju: push nosilcu", o);
     let z = await zvonec("ana");
@@ -152,7 +154,7 @@ const pushServer = http.createServer((req, res) => {
 
     prejeto.length = 0;
     await api("POST", `/workspace/tasks/${N.id}/posts`, T.luka, { kind: "note", body: "Logo naj bo\nvecji. " + "a".repeat(300) });
-    p = await pocakaj(() => prejeto.find((x) => x.ime === "ana")); o = A.odpri(p.telo);
+    p = await cakajPush(A, "Opomba vodje"); o = A.odpri(p.telo);
     assert(o.title === "Opomba vodje" && o.body.startsWith("@luka: Plakat za petek\nLogo naj bo vecji.") && o.body.endsWith("…") && o.body.length < 200, "opomba vodje: push z izsekom", o);
     await api("POST", `/workspace/tasks/${N.id}/posts`, T.bor, { kind: "comment", body: "Pomagam" });
     assert(await pocakaj(async () => (await zvonec("luka")).unread === 1 && (await zvonec("ana")).unread === 3), "komentar tretjega: avtor in nosilec");
@@ -162,8 +164,8 @@ const pushServer = http.createServer((req, res) => {
 
     prejeto.length = 0;
     await api("PATCH", `/workspace/tasks/${N.id}`, T.ana, { status: "review" });
-    p = await pocakaj(() => prejeto.find((x) => x.ime === "luka"));
-    assert(L.odpri(p.telo).title === "Naloga čaka na pregled" && (await zvonec("admin")).unread === 0, "v pregled: vodja razdelka, admin ne");
+    p = await cakajPush(L, "Naloga čaka na pregled");
+    assert(!!p && (await zvonec("admin")).unread === 0, "v pregled: vodja razdelka, admin ne");
     let n0 = await vrstic();
     await api("PATCH", `/workspace/tasks/${N.id}`, T.ana, { status: "review", title: "Plakat za petek" });
     await api("PATCH", `/workspace/tasks/${N.id}`, T.luka, { status: "doing" }); await api("PATCH", `/workspace/tasks/${N.id}`, T.luka, { status: "review" }); await spi(200);
@@ -217,6 +219,19 @@ const pushServer = http.createServer((req, res) => {
     assert((await pool.query("SELECT COUNT(*)::int AS n FROM workspace_push_subscriptions WHERE user_id=$1", [ID.luka])).rows[0].n === 10, "najvec 10 naprav na uporabnika");
     assert(!log.includes(IZVOR + "/") && !log.includes(A.telo.keys.auth) && !log.includes(SKRIVNOST), "dnevnik brez naslova naprave, kljucev in skrivnosti");
 
+    // Kdor pozna naslov tuje naprave, nima pa njenih kljucev, je ne sme prevzeti (in nato odjaviti).
+    const V = naprava("vztrajna"); await api("POST", "/workspace/push/subscriptions", T.ana, V.telo);
+    r = await api("POST", "/workspace/push/subscriptions", T.bor, { endpoint: V.telo.endpoint, keys: naprava("x").telo.keys });
+    await api("POST", "/workspace/push/unsubscribe", T.bor, { endpoint: V.telo.endpoint });
+    assert(r.status === 409 && r.body.error === "device_taken" && (await nap("vztrajna"))?.user_id === ID.ana, "tuja naprava z drugimi kljuci: 409, lastnik ostane", r);
+    const novaK = naprava("x").telo.keys; r = await api("POST", "/workspace/push/subscriptions", T.ana, { endpoint: V.telo.endpoint, keys: novaK });
+    assert(r.status === 201 && (await pool.query("SELECT auth FROM workspace_push_subscriptions WHERE endpoint=$1", [V.telo.endpoint])).rows[0].auth === novaK.auth, "svoja naprava z novimi kljuci: posodobljena");
+
+    // Vgrajeni fetch (undici) za vsak nov streznik trajno obdrzi ~20 kB; naslov poda uporabnik, zato posiljanje ne sme iti skozenj.
+    const pravi = globalThis.fetch; let klicev = 0; globalThis.fetch = () => { klicev++; throw new Error("fetch"); };
+    const izid = await ustvariWebPush({ skrivnost: SKRIVNOST, testniIzvor: IZVOR, log: tih }).poslji({ endpoint: IZVOR + "/brezfetch", ...dobra }, { title: "x" });
+    globalThis.fetch = pravi; assert(izid === "ok" && klicev === 0, "posiljanje brez trajnih povezav (brez fetch)", [izid, klicev]);
+
     console.log("\n# 8. Opomnik na rok (delavec)");
     const obv = require("../workspace_obvestila").ustvari({ pool, push: ustvariWebPush({ log: tih }) });
     await pool.query("DELETE FROM workspace_notifications");
@@ -235,6 +250,39 @@ const pushServer = http.createServer((req, res) => {
     const pred = await vrstic(); await pool.query("UPDATE workspace_notifications SET created_at='2027-01-01' WHERE id=(SELECT MIN(id) FROM workspace_notifications)"); await obv.krog(new Date("2027-05-09T02:00:00Z"));
     assert(await vrstic() === pred - 1, "starejse od 90 dni pobrise");
 
+    // Rok: datum v odgovoru, TTL najvec do polnoci (po njej »Jutri« ne drzi).
+    const poslano = []; const lazni = { javniKljuc: "x", poslji: async (n, v, m = {}) => { poslano.push({ e: n.endpoint, v, m }); if (lazni.ob) await lazni.ob(n); return "ok"; } };
+    const obv2 = require("../workspace_obvestila").ustvari({ pool, push: lazni });
+    await pool.query("DELETE FROM workspace_push_subscriptions"); await pool.query("UPDATE workspace_tasks SET status='todo', assignee_user_id=$2, due_date='2027-06-10' WHERE id=$1", [N.id, ID.ana]);
+    const dodajNapravo = (u, e) => pool.query("INSERT INTO workspace_push_subscriptions (user_id, endpoint, p256dh, auth) VALUES ($1,$2,$3,$4)", [u, IZVOR + "/" + e, dobra.p256dh, dobra.auth]);
+    for (let i = 0; i < 10; i++) await dodajNapravo(ID.ana, "s" + i);
+    await obv2.krog(new Date("2027-06-09T10:00:00Z"));
+    assert(poslano.length === 10 && poslano.every((x) => x.m.ttl >= 60 && x.m.ttl <= 86400), "opomnik: TTL omejen do polnoci", poslano[0]);
+    assert((await zvonec("ana")).notifications.find((x) => x.kind === "due").due_date === "2027-06-10", "opomnik: due_date v odgovoru");
+
+    // Dostop odvzet, medtem ko prva skupina 10 se visi: druga skupina ga preveri znova.
+    await dodajNapravo(ID.bor, "zadnja"); poslano.length = 0; let odvzeto = false;
+    lazni.ob = async () => { if (!odvzeto) { odvzeto = true; await pool.query("DELETE FROM workspace_access WHERE user_id=$1", [ID.bor]); } };
+    obv2.sprozi({ nalogaId: N.id, razdelekId: S, kdo: ID.luka, dogodki: [{ kind: "comment", komu: [ID.ana] }, { kind: "comment", komu: [ID.bor] }] }); await obv2.pocakaj();
+    assert(poslano.length === 10 && !poslano.some((x) => x.e.endsWith("/zadnja")), "dostop odvzet med posiljanjem: druga skupina ga ne dobi", poslano.length);
+    await pool.query("INSERT INTO workspace_access (section_id, user_id, level) VALUES ($1,$2,'member')", [S, ID.bor]); lazni.ob = null;
+    await pool.query("UPDATE workspace_sections SET archived_at=NOW() WHERE id=$1", [S]); poslano.length = 0;
+    obv2.sprozi({ nalogaId: N.id, razdelekId: S, kdo: ID.luka, dogodki: [{ kind: "comment", komu: [ID.ana] }] }); await obv2.pocakaj();
+    assert(poslano.length === 0, "arhiviran razdelek: nic na napravo"); await pool.query("UPDATE workspace_sections SET archived_at=NULL WHERE id=$1", [S]);
+
+    // Zaklenjena tabela: zapis obvestila obupa po 1 s (55P03) in ne drzi povezave glavnega poola.
+    const zak = await pool.connect(); await zak.query("BEGIN"); await zak.query("LOCK TABLE workspace_notifications IN ACCESS EXCLUSIVE MODE");
+    await api("POST", `/workspace/tasks/${N.id}/posts`, T.luka, { kind: "comment", body: "zaklep" });
+    const obupal = await pocakaj(() => /obvestilo ni zapisano: 55P03/.test(log), 6000); await zak.query("ROLLBACK"); zak.release();
+    assert(!!obupal, "zaklep: zapis obvestila ima casovno mejo");
+
+    // Vrstice racuna, ki ga ni vec (prijava naprave med izbrisom): delavec jih pobrise.
+    await dodajNapravo(999999, "duh"); await pool.query("INSERT INTO workspace_notifications (user_id, kind, task_id, actor_user_id) VALUES (999999,'comment',$1,$2), ($2,'comment',$1,999999)", [N.id, ID.ana]);
+    await obv2.krog(new Date("2027-06-09T02:00:00Z"));
+    r = (await pool.query("SELECT (SELECT COUNT(*) FROM workspace_push_subscriptions WHERE user_id=999999)::int AS a, (SELECT COUNT(*) FROM workspace_notifications WHERE user_id=999999 OR actor_user_id=999999)::int AS b, (SELECT COUNT(*) FROM workspace_push_subscriptions)::int AS c")).rows[0];
+    assert(r.a === 0 && r.b === 0 && r.c === 11, "ostanki izbrisanega racuna pobrisani, zive naprave ostanejo", r);
+    await pool.query("DELETE FROM workspace_push_subscriptions");
+
     console.log("\n# 9. DELETE /me");
     await api("POST", "/workspace/push/subscriptions", T.bor, naprava("bor").telo);
     await api("POST", `/workspace/tasks/${N.id}/posts`, T.bor, { kind: "comment", body: "zadnji" });
@@ -248,7 +296,7 @@ const pushServer = http.createServer((req, res) => {
     console.log("\n# 10. Izpad zapisa obvestila ne podre dela z nalogami");
     await pool.query("ALTER TABLE workspace_notifications RENAME TO workspace_notifications_x");
     r = await api("PATCH", `/workspace/tasks/${N.id}`, T.ana, { status: "review" }); assert(r.status === 200 && r.body.task.status === "review", "brez tabele obvestil se status vseeno shrani", r.status);
-    await pocakaj(() => /obvestilo ni zapisano/.test(log)); assert(/obvestilo ni zapisano: 42P01/.test(log), "napaka je v dnevniku");
+    await pocakaj(() => /obvestilo ni zapisano: 42P01/.test(log)); assert(/obvestilo ni zapisano: 42P01/.test(log), "napaka je v dnevniku");
     await pool.query("ALTER TABLE workspace_notifications_x RENAME TO workspace_notifications");
     const izvor = fs.readFileSync(path.join(KOREN, "workspace_obvestila.js"), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "");
     assert(!/skenPool/.test(izvor), "samo glavni pool");

@@ -1,5 +1,5 @@
 "use strict";
-// Potisna obvestila v brskalnik (Web Push) za delovni prostor ekipe (ekipa.outly.si; migracija 082, I76). Brez novih odvisnosti: vgrajena `crypto` in `fetch`.
+// Potisna obvestila v brskalnik (Web Push) za delovni prostor ekipe (ekipa.outly.si; migracija 082, I76). Brez novih odvisnosti: vgrajena `crypto` in `https`.
 //
 // Kaj dela: vsebino zasifrira za eno napravo (RFC 8291 + RFC 8188, aes128gcm), zahtevek podpise z VAPID (RFC 8292, ES256) in ga poslje streznku za obvestila, ki ga je
 // izbral brskalnik (Apple, Google, Mozilla, Microsoft). Vsebine ta streznik ne more prebrati.
@@ -11,6 +11,8 @@
 // Pravila (I76): modul NIKOLI ne vrze izjeme navzven iz `poslji`; vsak zahtevek ima rok; naslova naprave (endpoint je skrivnost: kdor ga pozna, lahko poslje), kljucev in
 // vsebine ne zapise v dnevnik. Endpoint poda odjemalec, zato SSRF: samo https na znane streznike za obvestila, brez vrat, brez preusmeritev.
 const crypto = require("crypto");
+const http = require("http");
+const https = require("https");
 
 const PRIPONE = [".push.apple.com", ".push.services.mozilla.com", ".notify.windows.com"];
 const GOSTITELJI = new Set(["fcm.googleapis.com"]);
@@ -19,6 +21,7 @@ const NAJVEC_ENDPOINT = 1000;
 const NAJVEC_VSEBINE = 3000;          // bajtov nesifrirane vsebine; streznki zagotavljajo 4096 za sifrirano sporocilo
 const JWT_VELJA_S = 12 * 3600;        // RFC 8292: najvec 24 h
 const JWT_OSVEZI_S = 3600;
+const NAJVEC_ZETONOV = 50;            // poddomene poda odjemalec, zato je predpomnilnik zetonov omejen
 
 const b64u = (b) => Buffer.from(b).toString("base64url");
 const hkdf = (sol, ikm, info, n) => Buffer.from(crypto.hkdfSync("sha256", ikm, sol, info, n));
@@ -51,7 +54,7 @@ function sifriraj(vsebina, p256dh, auth, dolocen = {}) {
 function veljavenEndpoint(v, testniIzvor) {
   if (typeof v !== "string" || v.length > NAJVEC_ENDPOINT || /[\s\\]/.test(v)) return null;
   let u; try { u = new URL(v); } catch { return null; }
-  if (u.username || u.password || u.hash) return null;
+  if (u.username || u.password || u.href.includes("#") || u.href.endsWith("?")) return null;   // golo # ali ? bi isto napravo zapisalo dvakrat
   if (testniIzvor && u.origin === testniIzvor) return u.href;
   if (u.protocol !== "https:" || u.port !== "" || u.href.length > NAJVEC_ENDPOINT) return null;
   return GOSTITELJI.has(u.hostname) || PRIPONE.some((p) => u.hostname.endsWith(p)) ? u.href : null;
@@ -63,6 +66,20 @@ function veljavnaKljuca(p256dh, auth) {
   if (t.length !== 65 || t[0] !== 4 || a.length !== 16) return null;
   try { crypto.ECDH.convertKey(t, "prime256v1", undefined, undefined, "uncompressed"); } catch { return null; }
   return { p256dh: b64u(t), auth: b64u(a) };
+}
+
+// POST brez trajne povezave (agent: false). NE `fetch`: undici za vsak nov streznik trajno obdrzi ~20 kB, poddomeno pa izbere odjemalec (izmerjeno pri pregledu #464).
+// Preusmeritvam `https.request` ne sledi; telesa odgovora ne beremo. Vrne status.
+function posljiZahtevek(url, headers, telo, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const r = (url.startsWith("https:") ? https : http).request(url, { method: "POST", agent: false, signal: AbortSignal.timeout(timeoutMs), headers: { ...headers, "content-length": telo.length } }, (o) => {
+      o.on("error", () => {});
+      resolve(o.statusCode);
+      r.destroy();
+    });
+    r.on("error", reject);   // po resolve brez ucinka
+    r.end(telo);
+  });
 }
 
 function ustvariWebPush({ skrivnost = "", subjekt = "https://ekipa.outly.si", timeoutMs = 10000, testniIzvor = "", log = console, zdaj = Date.now } = {}) {
@@ -80,6 +97,7 @@ function ustvariWebPush({ skrivnost = "", subjekt = "https://ekipa.outly.si", ti
       const p = b64u(JSON.stringify({ typ: "JWT", alg: "ES256" })) + "." + b64u(JSON.stringify({ aud: izvor, exp: t + JWT_VELJA_S, sub: subjekt }));
       // ES256 za JWT: r || s (ieee-p1363), NE DER (ista past kot v push_apns.js).
       z = { cas: t, jwt: p + "." + b64u(crypto.sign("sha256", Buffer.from(p), { key: par.kljuc, dsaEncoding: "ieee-p1363" })) };
+      if (zetoni.size >= NAJVEC_ZETONOV) zetoni.clear();
       zetoni.set(izvor, z);
     }
     return `vapid t=${z.jwt}, k=${par.javni}`;
@@ -93,12 +111,11 @@ function ustvariWebPush({ skrivnost = "", subjekt = "https://ekipa.outly.si", ti
       if (!url) return "neveljavna";
       const telo = Buffer.from(JSON.stringify(vsebina));
       if (telo.length > NAJVEC_VSEBINE) return "napaka";
-      const o = await fetch(url, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(timeoutMs), body: sifriraj(telo, naprava.p256dh, naprava.auth),
-        headers: { authorization: avtorizacija(new URL(url).origin), "content-encoding": "aes128gcm", "content-type": "application/octet-stream", ttl: String(ttl), urgency: "high" } });
-      if (o.body) await o.body.cancel().catch(() => {});
-      if (o.status >= 200 && o.status < 300) return "ok";
-      if (o.status === 404 || o.status === 410) return "neveljavna";
-      log.error(`[web-push] ${new URL(url).hostname} je zavrnil obvestilo: ${o.status}`);
+      const status = await posljiZahtevek(url, { authorization: avtorizacija(new URL(url).origin), "content-encoding": "aes128gcm", "content-type": "application/octet-stream", ttl: String(ttl), urgency: "high" },
+        sifriraj(telo, naprava.p256dh, naprava.auth), timeoutMs);
+      if (status >= 200 && status < 300) return "ok";
+      if (status === 404 || status === 410) return "neveljavna";
+      log.error(`[web-push] ${new URL(url).hostname} je zavrnil obvestilo: ${status}`);
       return "napaka";
     } catch (e) {
       log.error(`[web-push] posiljanje ni uspelo: ${(e && e.name) || "napaka"}`);   // brez e.message: lahko vsebuje naslov naprave
