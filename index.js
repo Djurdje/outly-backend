@@ -1745,6 +1745,10 @@ app.delete("/me", requireAuth, omeji({ kljuc: "delete", najvec: 5, oknoSekund: 3
       await odjemalec.query("UPDATE workspace_posts SET meta = jsonb_set(meta, '{from_user_id}', 'null'::jsonb) WHERE kind = 'status' AND meta->>'from_user_id' = $1::text", [String(req.user.userId)]);
       await odjemalec.query("UPDATE workspace_posts SET meta = jsonb_set(meta, '{to_user_id}', 'null'::jsonb) WHERE kind = 'status' AND meta->>'to_user_id' = $1::text", [String(req.user.userId)]);
       await odjemalec.query("UPDATE workspace_access SET added_by = NULL WHERE added_by = $1", [req.user.userId]);
+      // Obvestila ekipe (082, I76): zvoncek in naprave uporabnika se pobrisejo; v obvestilih drugih ostane dejanje brez avtorja.
+      await odjemalec.query("DELETE FROM workspace_push_subscriptions WHERE user_id = $1", [req.user.userId]);
+      await odjemalec.query("DELETE FROM workspace_notifications WHERE user_id = $1", [req.user.userId]);
+      await odjemalec.query("UPDATE workspace_notifications SET actor_user_id = NULL WHERE actor_user_id = $1", [req.user.userId]);
 
       // 1c. #276 S4: cakajoca (neplacana) narocila se prekliceta, SAMO v tej transakciji. Brez tega bi anonimizacija (user_id -> NULL) pustila odprt Checkout:
       //     kupec bi ga lahko se placal, zakljuci() bi naredil vstopnice brez imetnika, brez potrdila, vracila bi ne bilo (denar bi sel klubu). Preklic sprozi
@@ -5276,7 +5280,10 @@ const agentApi = require("./agent_api").ustvari({
 app.use("/agent/api", agentApi.router);
 // Delovni prostor ekipe v1 (#455, migracija 080, I75; workspace.js): /workspace/* za prijavljene z dostopom (vrstica workspace_access ali vloga admin; brez dostopa 404),
 // /admin/api/workspace/* samo vloga admin (router `admin`). Samo glavni pool, nikoli skenPool; pisanje omejeno na uporabnika (WORKSPACE_PISANJE_NA_URO, privzeto 300/h).
-const workspace = require("./workspace").ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000),
+// Obvestila ekipe (082, I76): zvoncek + Web Push. WEB_PUSH_SKRIVNOST (en nakljucen niz) ni nastavljena -> push izklopljen, zvoncek dela. WEB_PUSH_TEST_IZVOR samo za teste (http://127.0.0.1:vrata).
+const workspaceObvestila = require("./workspace_obvestila").ustvari({ pool,
+  push: require("./push_web").ustvariWebPush({ skrivnost: process.env.WEB_PUSH_SKRIVNOST, testniIzvor: process.env.WEB_PUSH_TEST_IZVOR }) });
+const workspace = require("./workspace").ustvari({ pool, requireAuth, obvestila: workspaceObvestila, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000),
   zaklepMs: okoljeCelo("WORKSPACE_ZAKLEP_MS", 3000, 100, 60000) });   // WORKSPACE_ZAKLEP_MS: samo za teste (pocasen CI); privzeto 3 s kot prej
 app.use("/workspace", workspace.router);
 admin.use("/workspace", workspace.adminRouter);
@@ -10123,6 +10130,20 @@ async function pocistiRezervacije() {
     k.konec();
     rezervacijeCiscenjeTece = false;
   }
+}
+// Opomniki na rok nalog ekipe (082, I76): vsakih 15 min, dela samo med 9. in 20. uro; najvec en opomnik na nalogo, osebo in rok (baza). 0 = izklop.
+const WORKSPACE_ROKI_MS = okoljeCelo("WORKSPACE_ROKI_MS", 15 * 60 * 1000, 0, 24 * 3600 * 1000);
+if (WORKSPACE_ROKI_MS > 0) {
+  const zamikRokov = Math.min(WORKSPACE_ROKI_MS, 3 * 60 * 1000);
+  const utrip = delavci.registriraj("workspace_roki", { periodaMs: WORKSPACE_ROKI_MS, zamikMs: zamikRokov });
+  let tece = false;
+  const krog = () => {
+    if (tece) return;
+    tece = true;   // obvisel krog ne sprozi novih (S1, kot rezervacije_ciscenje)
+    const k = utrip.zacetek();
+    workspaceObvestila.krog().catch((e) => console.error("[workspace-obvestila] opomniki niso uspeli:", (e && (e.code || e.message)) || "napaka")).finally(() => { k.konec(); tece = false; });
+  };
+  setTimeout(() => { krog(); setInterval(krog, WORKSPACE_ROKI_MS).unref(); }, zamikRokov).unref();
 }
 if (REZERVACIJE_CISCENJE_MS > 0) {
   // Prvi tek NE takoj po zagonu (glavni pool je takrat najbolj zaseden: prvi nakupi, health check, sken): vsaj 5 min + nakljucnih do 60 s

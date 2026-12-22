@@ -5,6 +5,7 @@
  *
  * Uporabniske poti (router `router`, priklop `app.use("/workspace", ...)`; vse za requireAuth):
  *   GET /workspace, GET /workspace/mine, GET /workspace/sections/:id,
+ *   obvestila (082, I76): GET /workspace/notifications, POST /workspace/notifications/read, /workspace/push* -> workspace_obvestila.js
  *   POST /workspace/sections/:id/tasks, GET|PATCH|DELETE /workspace/tasks/:id, POST /workspace/tasks/:id/posts, DELETE /workspace/posts/:id
  * Admin poti (router `adminRouter`, priklop `admin.use("/workspace", ...)` na routerju admin = requireAuth + requireRole("admin")):
  *   GET|POST /admin/api/workspace/sections, PATCH /sections/:id, PUT /sections/:id/access, DELETE /sections/:id/access/:userId
@@ -147,7 +148,7 @@ function nalogaJson(r, dodatno) {
 }
 
 function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, cloudName = () => process.env.CLOUDINARY_CLOUD_NAME, pisanjaNaUro = 300,
-  statementMs = 5000, zaklepMs = 3000 }) {
+  statementMs = 5000, zaklepMs = 3000, obvestila }) {
   // Transakcija na glavnem poolu: `statement_timeout` (poizvedba, ki se zatakne, ne drzi povezave) in `lock_timeout` (55P03 -> 503, ne cakanje).
   // Branje je READ ONLY. Med BEGIN in SET je en krog (simple query z vec stavki).
   async function vTransakciji(pisanje, fn) {
@@ -220,6 +221,9 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
   // =====================================================================================================================
   const router = express.Router();
   router.use(requireAuth);
+  // Zvoncek in potisna obvestila (I76). Oznacevanje prebranega in prijava naprave imata svoj omejevalnik, da ne porabljata kvote pisanja nalog.
+  obvestila.poti(router, { pot, vTransakciji, celoId, neveljavno, nenajdeno,
+    omejiObvestila: omeji({ kljuc: "workspace-obvestila", najvec: 600, oknoSekund: 3600, priNapaki: "lokalno", poUporabniku: true }) });
 
   // GET /workspace: razdelki z dostopom (admin: vsi nearhivirani) s stevci GLAVNIH nalog po statusu in »moje odprte« (glavne + podnaloge, dodeljene meni, ki niso done).
   router.get("/", pot("GET /workspace", async (req, res) => {
@@ -314,6 +318,8 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const t = await nalogaIzBaze(c, r.rows[0].id);
       return nalogaJson(t, { section_id: id, section_name: razdelek.name, body: telo });
     });
+    obvestila.sprozi({ nalogaId: nova.id, razdelekId: id, kdo: req.user.userId, dogodki: [   // po commitu, brez await (I76)
+      ...(nova.assignee ? [{ kind: "assigned", komu: [nova.assignee.user_id] }] : []), ...(nova.status === "review" ? [{ kind: "review", komu: "vodje" }] : [])] });
     return res.status(201).json({ task: nova });
   }));
 
@@ -363,6 +369,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     const id = celoId(req.params.id);
     if (id === null) throw nenajdeno();
     const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const dogodki = [];
     const out = await vTransakciji(true, async (c) => {
       // L1: zaklep vrstice dostopa novega dodeljenega PRED zaklepom naloge (isti vrstni red kot DELETE /me: dostop, nato naloga). Razdelek naloge se ne spreminja.
       let dodeljenMozen = null;
@@ -406,12 +413,15 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
         if ("assignee_user_id" in spremembe) {
           // V bazo SAMO ID-ja (imena izracuna branje iz `users`): ime izbrisanega ali preimenovanega uporabnika ne ostane v meta (S1); DELETE /me ID-ja nastavi na NULL.
           await dodajSistemskoObjavo(c, id, req.user.userId, { field: "assignee", from_user_id: star.assignee_user_id, to_user_id: spremembe.assignee_user_id });
+          if (spremembe.assignee_user_id !== null) dogodki.push({ kind: "assigned", komu: [spremembe.assignee_user_id] });
         }
+        if (spremembe.status === "review") dogodki.push({ kind: "review", komu: "vodje" });
       }
       const t = await nalogaIzBaze(c, id);
       const telo = (await c.query("SELECT body FROM workspace_tasks WHERE id = $1", [id])).rows[0].body;
       return nalogaJson(t, { section_id: d.razdelek.id, section_name: d.razdelek.name, body: telo });
     });
+    obvestila.sprozi({ nalogaId: id, razdelekId: out.section_id, kdo: req.user.userId, dogodki });   // po commitu, brez await (I76)
     return res.json({ task: out });
   }));
 
@@ -438,9 +448,11 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     const id = celoId(req.params.id);
     if (id === null) throw nenajdeno();
     const b = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    let naloga = null;
     const objava = await vTransakciji(true, async (c) => {
       const d = await nalogaZDostopom(c, req, id, false);
       if (!d) throw nenajdeno();
+      naloga = d.naloga;
       if (typeof b.kind !== "string" || !VRSTE_OBJAV.includes(b.kind)) throw neveljavno("kind", "kind must be comment, submission or note.");   // tudi `status` (sistemska)
       if (b.kind === "note" && !d.vodja) throw new NapakaPoti(403, { error: "lead_only", message: "Only a lead can add a note." });
       const telo = izbirnoBesedilo(b.body, "body", { max: MEJE.besedilo, vecVrstic: true });
@@ -453,6 +465,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       const p = r.rows[0];
       return { id: p.id, kind: p.kind, body: p.body, links: p.links, images: p.images, meta: p.meta, author: oseba(req.user.userId, req.user.username), author_level: d.vodja ? "lead" : "member", created_at: p.created_at };
     });
+    obvestila.sprozi({ nalogaId: id, razdelekId: naloga.section_id, kdo: req.user.userId, dogodki: [{ kind: objava.kind, komu: [naloga.assignee_user_id, naloga.created_by], postId: objava.id }] });
     return res.status(201).json({ post: objava });
   }));
 

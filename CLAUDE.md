@@ -43,7 +43,7 @@ index.js            glavni del API-ja (en proces; poti, middleware requireAuth/r
   placila_stripe.js, vracila_stripe.js, uskladitev_stripe.js, racuni.js, pavza_prodaje.js   plačila, vračila, dnevna uskladitev, davčni računi
   sken_okno.js, sken_opozorilo.js, vstopnica_priloge.js, mail_karta.js                       sken in vstopnice
   agent_api.js, agent_predlogi.js, admin_*.js, samodejna_objava.js                            admin panel in dostop za agenta
-  workspace.js                                                                                Delovni prostor (ekipa.outly.si)
+  workspace.js, workspace_obvestila.js, push_web.js                                           Delovni prostor (ekipa.outly.si) in njegova obvestila (zvonček, Web Push)
   push_apns.js, apple_preklic.js, delavci.js, baza_disk.js, sentry.js                         obvestila, Apple, delavci v ozadju, nadzor
                     Kaj dela modul, piše na vrhu datoteke. Podatki v kodi: `podatki/`; roki: `_orodja/roki.json`.
 admin/               admin panel v več datotekah, brez ogrodja in brez gradnje: `index.html` (lupina, prijava prek Supabase) + `*.js` moduli + `*.css`
