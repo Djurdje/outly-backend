@@ -63,6 +63,7 @@ function naprava(ime) {
 }
 const prejeto = [], odgovor = {};   // odgovor[ime] = status
 const pushServer = http.createServer((req, res) => {
+  if (req.url === "/preklop") return void req.socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
   const k = []; req.on("data", (d) => k.push(d)); req.on("end", () => {
     const ime = req.url.slice(1);
     prejeto.push({ ime, telo: Buffer.concat(k), glave: req.headers, metoda: req.method });
@@ -229,6 +230,9 @@ const pushServer = http.createServer((req, res) => {
 
     // Vgrajeni fetch (undici) za vsak nov streznik trajno obdrzi ~20 kB; naslov poda uporabnik, zato posiljanje ne sme iti skozenj.
     const pravi = globalThis.fetch; let klicev = 0; globalThis.fetch = () => { klicev++; throw new Error("fetch"); };
+    // 101: Node zapre zahtevek brez 'response' in 'error'; brez poslusalca 'close' bi delavec obvisel za vedno.
+    const preklop = await Promise.race([ustvariWebPush({ skrivnost: SKRIVNOST, testniIzvor: IZVOR, log: tih, timeoutMs: 1000 }).poslji({ endpoint: IZVOR + "/preklop", ...dobra }, { title: "x" }), new Promise((r) => setTimeout(() => r("visi"), 3000))]);
+    assert(preklop === "napaka", "odgovor 101: zahtevek se konca", preklop);
     const izid = await ustvariWebPush({ skrivnost: SKRIVNOST, testniIzvor: IZVOR, log: tih }).poslji({ endpoint: IZVOR + "/brezfetch", ...dobra }, { title: "x" });
     globalThis.fetch = pravi; assert(izid === "ok" && klicev === 0, "posiljanje brez trajnih povezav (brez fetch)", [izid, klicev]);
 
@@ -277,10 +281,10 @@ const pushServer = http.createServer((req, res) => {
     assert(!!obupal, "zaklep: zapis obvestila ima casovno mejo");
 
     // Vrstice racuna, ki ga ni vec (prijava naprave med izbrisom): delavec jih pobrise.
-    await dodajNapravo(999999, "duh"); await pool.query("INSERT INTO workspace_notifications (user_id, kind, task_id, actor_user_id) VALUES (999999,'comment',$1,$2), ($2,'comment',$1,999999)", [N.id, ID.ana]);
+    await dodajNapravo(999999, "duh"); await pool.query("INSERT INTO workspace_notifications (user_id, kind, task_id, actor_user_id, created_at) VALUES (999999,'comment',$1,$2,'2027-06-08'), ($2,'comment',$1,999999,'2027-06-08')", [N.id, ID.ana]);
     await obv2.krog(new Date("2027-06-09T02:00:00Z"));
-    r = (await pool.query("SELECT (SELECT COUNT(*) FROM workspace_push_subscriptions WHERE user_id=999999)::int AS a, (SELECT COUNT(*) FROM workspace_notifications WHERE user_id=999999 OR actor_user_id=999999)::int AS b, (SELECT COUNT(*) FROM workspace_push_subscriptions)::int AS c")).rows[0];
-    assert(r.a === 0 && r.b === 0 && r.c === 11, "ostanki izbrisanega racuna pobrisani, zive naprave ostanejo", r);
+    r = (await pool.query("SELECT (SELECT COUNT(*) FROM workspace_push_subscriptions WHERE user_id=999999)::int AS a, (SELECT COUNT(*) FROM workspace_notifications WHERE user_id=999999 OR actor_user_id=999999)::int AS b, (SELECT COUNT(*) FROM workspace_notifications WHERE created_at='2027-06-08' AND actor_user_id IS NULL)::int AS zivo, (SELECT COUNT(*) FROM workspace_push_subscriptions)::int AS c")).rows[0];
+    assert(r.a === 0 && r.b === 0 && r.zivo === 1 && r.c === 11, "ostanki izbrisanega racuna pobrisani, zive naprave ostanejo", r);
     await pool.query("DELETE FROM workspace_push_subscriptions");
 
     console.log("\n# 9. DELETE /me");

@@ -78,6 +78,7 @@ function posljiZahtevek(url, headers, telo, timeoutMs) {
       r.destroy();
     });
     r.on("error", reject);   // po resolve brez ucinka
+    r.on("close", () => reject(new Error("zaprto brez odgovora")));   // npr. 101: ne pride ne odgovor ne napaka (po resolve brez ucinka)
     r.end(telo);
   });
 }
