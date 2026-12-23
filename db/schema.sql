@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Vir resnice so migracije v db/migracije/ (poganja jih db/migrate.js ob vsakem
 -- deployu). Ta datoteka je izvoz sheme (pg_dump --schema-only) iz baze, na
--- kateri so bile pognane vse migracije 000–082, in sluzi samo za branje:
+-- kateri so bile pognane vse migracije 000–083, in sluzi samo za branje:
 -- da je struktura vidna na enem mestu in da se baze ne da izgubiti.
 --
 -- Osvezi po vsaki novi migraciji:
@@ -2662,6 +2662,25 @@ ALTER SEQUENCE public.workspace_sections_id_seq OWNED BY public.workspace_sectio
 
 
 --
+-- Name: workspace_task_assignees; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_task_assignees (
+    task_id integer NOT NULL,
+    user_id integer NOT NULL,
+    added_by integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE workspace_task_assignees; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_task_assignees IS 'Delovni prostor (083, I75): nosilci naloge (0-10); user_id/added_by brez tujega kljuca na users. workspace_tasks.assignee_user_id = prvi nosilec (created_at, user_id) ali NULL.';
+
+
+--
 -- Name: workspace_tasks; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3408,6 +3427,14 @@ ALTER TABLE ONLY public.workspace_push_subscriptions
 
 ALTER TABLE ONLY public.workspace_sections
     ADD CONSTRAINT workspace_sections_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: workspace_task_assignees workspace_task_assignees_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_task_assignees
+    ADD CONSTRAINT workspace_task_assignees_pkey PRIMARY KEY (task_id, user_id);
 
 
 --
@@ -4476,6 +4503,20 @@ CREATE INDEX workspace_push_subscriptions_user_idx ON public.workspace_push_subs
 
 
 --
+-- Name: workspace_task_assignees_added_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_task_assignees_added_by_idx ON public.workspace_task_assignees USING btree (added_by) WHERE (added_by IS NOT NULL);
+
+
+--
+-- Name: workspace_task_assignees_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_task_assignees_user_idx ON public.workspace_task_assignees USING btree (user_id);
+
+
+--
 -- Name: workspace_tasks_assignee_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5237,6 +5278,14 @@ ALTER TABLE ONLY public.workspace_notifications
 
 ALTER TABLE ONLY public.workspace_posts
     ADD CONSTRAINT workspace_posts_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.workspace_tasks(id);
+
+
+--
+-- Name: workspace_task_assignees workspace_task_assignees_task_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_task_assignees
+    ADD CONSTRAINT workspace_task_assignees_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.workspace_tasks(id);
 
 
 --
