@@ -451,8 +451,9 @@ const znak = (koda) => String.fromCharCode(koda);   // brez literalnih izhodnih 
     }
     r = await api("GET", `/workspace/tasks/${N1}`, Z("ana"));
     const po = r.body.posts.filter((p) => p.meta && p.meta.field === "assignee");
-    const zadnja = po[po.length - 1], srednja = po[po.length - 2];
-    assert(zadnja.meta.to === null && zadnja.meta.to_user_id === null && zadnja.meta.from === "ana" && srednja.meta.from === null && srednja.meta.from_user_id === null && srednja.meta.to === "ana", "GET naloge po izbrisu: to/from izbrisanega = null (oblika { field, from, to, from_user_id, to_user_id } ostane)", po.map((p) => p.meta));
+    // 083: zamenjava nosilca = dve objavi (odstranjen + dodan): ..., [dodana ana], [odstranjena ana], [dodan izbrisani]
+    const zadnja = po[po.length - 2], srednja = po[po.length - 3], dodanIzbrisani = po[po.length - 1];
+    assert(dodanIzbrisani.meta.to === null && dodanIzbrisani.meta.to_user_id === null && dodanIzbrisani.meta.from === null && zadnja.meta.to === null && zadnja.meta.to_user_id === null && zadnja.meta.from === "ana" && srednja.meta.from === null && srednja.meta.from_user_id === null && srednja.meta.to === "ana", "GET naloge po izbrisu: to/from izbrisanega = null (oblika { field, from, to, from_user_id, to_user_id } ostane)", po.map((p) => p.meta));
     const tuj = r.body.posts.find((p) => p.body === "Komentar izbrisanega");
     assert(r.status === 200 && tuj && tuj.author.user_id === null && tuj.author.username === "" && r.body.task.assignee === null, "GET naloga po izbrisu: avtor user_id null, assignee null", tuj);
     r = await api("GET", `/workspace/sections/${IT}`, Z("ana"));

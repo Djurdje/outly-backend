@@ -210,7 +210,7 @@ const pushServer = http.createServer((req, res) => {
     await api("POST", "/workspace/push/subscriptions", T.bor, A.telo); assert((await nap("ana")).user_id === ID.bor, "drug racun na isti napravi jo prevzame (prejsnji tam ne dobi nicesar vec)");
     await api("POST", "/workspace/push/subscriptions", T.ana, A.telo); await spi(150);
     const sprozi = async (st) => { odgovor.ana = st; prejeto.length = 0; const t0 = Date.now(); const x = await api("POST", `/workspace/tasks/${N.id}/posts`, T.luka, { kind: "comment", body: "x" }); return { x, ms: Date.now() - t0 }; };
-    await pool.query("UPDATE workspace_tasks SET assignee_user_id=$1 WHERE id=$2", [ID.ana, N.id]);
+    await pool.query("UPDATE workspace_tasks SET assignee_user_id=$1 WHERE id=$2", [ID.ana, N.id]); await pool.query("DELETE FROM workspace_task_assignees WHERE task_id=$1", [N.id]); await pool.query("INSERT INTO workspace_task_assignees (task_id, user_id) VALUES ($1,$2)", [N.id, ID.ana]);
     await sprozi(500); await pocakaj(() => prejeto.length); await spi(150); assert(!!(await nap("ana")), "500: naprava ostane");
     await sprozi(302); await pocakaj(() => prejeto.length); await spi(200); assert(!prejeto.some((x) => x.ime === "preusmerjeno") && !!(await nap("ana")), "preusmeritvi ne sledi");
     const mo = await sprozi("molci"); assert(mo.x.status === 201 && mo.ms < 1500, "streznik za obvestila molci: objava je takoj shranjena", mo.ms);
@@ -257,7 +257,7 @@ const pushServer = http.createServer((req, res) => {
     // Rok: datum v odgovoru, TTL najvec do polnoci (po njej »Jutri« ne drzi).
     const poslano = []; const lazni = { javniKljuc: "x", poslji: async (n, v, m = {}) => { poslano.push({ e: n.endpoint, v, m }); if (lazni.ob) await lazni.ob(n); return "ok"; } };
     const obv2 = require("../workspace_obvestila").ustvari({ pool, push: lazni });
-    await pool.query("DELETE FROM workspace_push_subscriptions"); await pool.query("UPDATE workspace_tasks SET status='todo', assignee_user_id=$2, due_date='2027-06-10' WHERE id=$1", [N.id, ID.ana]);
+    await pool.query("DELETE FROM workspace_push_subscriptions"); await pool.query("UPDATE workspace_tasks SET status='todo', assignee_user_id=$2, due_date='2027-06-10' WHERE id=$1", [N.id, ID.ana]); await pool.query("DELETE FROM workspace_task_assignees WHERE task_id=$1", [N.id]); await pool.query("INSERT INTO workspace_task_assignees (task_id, user_id) VALUES ($1,$2)", [N.id, ID.ana]);
     const dodajNapravo = (u, e) => pool.query("INSERT INTO workspace_push_subscriptions (user_id, endpoint, p256dh, auth) VALUES ($1,$2,$3,$4)", [u, IZVOR + "/" + e, dobra.p256dh, dobra.auth]);
     for (let i = 0; i < 10; i++) await dodajNapravo(ID.ana, "s" + i);
     await obv2.krog(new Date("2027-06-09T10:00:00Z"));
