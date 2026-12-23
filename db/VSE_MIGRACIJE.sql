@@ -4284,7 +4284,9 @@ COMMENT ON TABLE workspace_push_subscriptions IS 'Delovni prostor (082, I76): na
 -- SAMO DODAJANJE: nova tabela + 2 indeksa + prepis obstojecih dodelitev z INSERT ... SELECT (brez UPDATE/DELETE obstojecih podatkov; ON CONFLICT DO NOTHING = varen ponovni zagon).
 -- BREZ TUJEGA KLJUCA NA users (kot 080): user_id/added_by sta navadna INTEGER; DELETE /me ju ocisti v isti transakciji. Tuji kljuc task_id (znotraj workspace_*) je pokrit s primarnim
 -- kljucom (task_id, user_id) z vodilnim stolpcem kljuca (I65). Indeks (user_id): »moje naloge« (GET /workspace/mine, my_open) in ciscenje ob izbrisu racuna; (added_by) za isto ciscenje.
--- POT NAZAJ: stara koda bere samo assignee_user_id (prvi nosilec) in ne ve za dodatne; tabela je neodvisna, revert kode ali Render Rollback jo pusti pri miru.
+-- POT NAZAJ / DEPLOY: stara koda bere in pise samo assignee_user_id (prvi nosilec) in ne ve za dodatne; tabela je neodvisna, revert kode ali Render Rollback jo pusti pri miru.
+-- Zapis stare instance (samo stolpec, tabela prazna) nova koda bere kot EDINEGA nosilca (branje, /mine, my_open, opomnik, obvestila) in ga ob prvi spremembi seznama prepise v tabelo.
+-- Neprazna tabela vedno velja: zamenjava nosilca prek stare kode (A -> B v stolpcu, tabela ostane [A]) ostane neopazena, dokler se seznam ne spremeni (past, ARCHITECTURE).
 -- lock_timeout 800 ms kot 068-082 (migrate.js ob izteku ponovi).
 
 SET LOCAL lock_timeout = '800ms';
@@ -4392,7 +4394,7 @@ INSERT INTO schema_migrations (datoteka, odtis) VALUES
     ('080_workspace.sql', '8b7fac99d3423eb7'),
     ('081_workspace_podnaloge.sql', 'bd8c760ae005938d'),
     ('082_workspace_obvestila.sql', 'cc73dd829ecd14d9'),
-    ('083_workspace_nosilci.sql', '5470be99e6bdfe52')
+    ('083_workspace_nosilci.sql', '2bd8964a57de4bb6')
 ON CONFLICT (datoteka) DO NOTHING;
 
 COMMIT;

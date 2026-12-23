@@ -289,6 +289,111 @@ async function api(method, p, token, body) {
       assert(fin.length === new Set(fin).size && (await prvi(H)) === (fin.length ? fin[0] : null), "po sociasnih PATCH-ih: brez podvojitev, stolpec = prvi", [fin, await prvi(H)]);
     }
 
+    console.log("\n# 11. Stara instanca (med deployem / po vrnitvi): zapise samo stolpec assignee_user_id, tabela je prazna");
+    {
+      const samoStolpec = async (id, u) => { await pool.query("DELETE FROM workspace_task_assignees WHERE task_id=$1", [id]); await pool.query("UPDATE workspace_tasks SET assignee_user_id=$2 WHERE id=$1", [id, u]); };
+      r = await nova(IT, "luka", { title: "Stolpec", assignee_user_ids: [ID.ana] }); const F = r.body.task.id;
+      await samoStolpec(F, ID.bor);
+      r = await api("GET", `/workspace/tasks/${F}`, Z("ana"));
+      assert(r.status === 200 && JSON.stringify(ids(r.body.task)) === JSON.stringify([ID.bor]) && r.body.task.assignee.user_id === ID.bor, "GET: prazna tabela + stolpec = edini nosilec", r.body.task);
+      r = await api("GET", `/workspace/sections/${IT}`, Z("ana"));
+      assert(JSON.stringify(ids(r.body.tasks.find((x) => x.id === F))) === JSON.stringify([ID.bor]), "GET razdelka: nosilec iz stolpca");
+      r = await api("GET", "/workspace/mine", Z("bor"));
+      assert(r.body.tasks.some((x) => x.id === F && x.assignees.length === 1), "/mine: naloga je na seznamu nosilca iz stolpca");
+      r = await api("GET", "/workspace/mine", Z("ana"));
+      assert(!r.body.tasks.some((x) => x.id === F), "/mine: prejsnji nosilec (samo v tabeli, ki je prazna) je ni vec");
+      const pricakovano = async (u) => (await pool.query(
+        `SELECT count(*)::int AS n FROM workspace_tasks t WHERE t.section_id=$2 AND t.deleted_at IS NULL AND t.status<>'done'
+           AND (EXISTS (SELECT 1 FROM workspace_task_assignees a WHERE a.task_id=t.id AND a.user_id=$1) OR (t.assignee_user_id=$1 AND NOT EXISTS (SELECT 1 FROM workspace_task_assignees a WHERE a.task_id=t.id)))`, [u, IT])).rows[0].n;
+      r = await api("GET", "/workspace", Z("bor"));
+      assert(r.body.sections.find((x) => x.id === IT).my_open === await pricakovano(ID.bor) && (await pricakovano(ID.bor)) >= 1, "my_open steje tudi nalogo iz stolpca", [r.body.sections.find((x) => x.id === IT).my_open, await pricakovano(ID.bor)]);
+      naloga6 = F; await pool.query("DELETE FROM workspace_notifications");
+      await api("POST", `/workspace/tasks/${F}/posts`, Z("dva"), { kind: "comment", body: "k" });
+      assert(await pocakaj(async () => (await vrstic("comment", ID.bor)) === 1 && (await vrstic("comment", ID.luka)) === 1), "komentar: nosilec iz stolpca dobi obvestilo");
+      const obv2 = require("../workspace_obvestila").ustvari({ pool, push: { javniKljuc: null } });
+      await pool.query("DELETE FROM workspace_notifications"); await pool.query("UPDATE workspace_tasks SET due_date='2027-04-10' WHERE id=$1", [F]);
+      await obv2.krog(new Date("2027-04-09T10:00:00Z"));
+      assert((await vrstic("due", ID.bor)) === 1, "due: nosilec iz stolpca dobi opomnik");
+      await pool.query("UPDATE workspace_tasks SET due_date=NULL WHERE id=$1", [F]);
+      // PATCH: obstojeci seznam = stolpec; samo cene je NOV, bor se zapise kot prvi
+      await pool.query("DELETE FROM workspace_notifications");
+      const pr = (await objav(F)).length;
+      r = await patch(F, "luka", { assignee_user_ids: [ID.bor, ID.cene] });
+      assert(r.status === 200 && JSON.stringify(ids(r.body.task)) === JSON.stringify([ID.bor, ID.cene]), "PATCH [bor, cene]: bor ostane prvi", r.body);
+      o = (await objav(F)).slice(pr);
+      assert(o.length === 1 && o[0].from_user_id === null && o[0].to_user_id === ID.cene, "samo ena objava: dodan cene (bor ni »nov«)", o);
+      assert(JSON.stringify(await nosilci(F)) === JSON.stringify([ID.bor, ID.cene]) && (await prvi(F)) === ID.bor, "tabela zdaj vsebuje oba, stolpec = bor");
+      await spi(300);
+      assert((await vrstic("assigned", ID.cene)) === 1 && (await vrstic("assigned", ID.bor)) === 0, "assigned samo cene");
+      // star odjemalec: X je ze (edini) nosilec iz stolpca -> brez spremembe; null -> odstrani
+      r = await nova(IT, "luka", { title: "Stolpec 2", assignee_user_ids: [ID.ana] }); const F2 = r.body.task.id;
+      await samoStolpec(F2, ID.bor);
+      const pr2 = (await objav(F2)).length;
+      r = await patch(F2, "luka", { assignee_user_id: ID.bor });
+      assert(r.status === 200 && JSON.stringify(ids(r.body.task)) === JSON.stringify([ID.bor]) && (await objav(F2)).length === pr2, "star X = stolpec: nosilec ostane, brez nove objave", r.body);
+      r = await patch(F2, "luka", { assignee_user_id: null });
+      o = (await objav(F2)).slice(pr2);
+      assert(r.status === 200 && r.body.task.assignees.length === 0 && (await prvi(F2)) === null && o.length === 1 && o[0].from_user_id === ID.bor && o[0].to_user_id === null, "star null: odstranjen nosilec iz stolpca (ena objava)", [r.body, o]);
+      // neskladje: tabela [ana], stolpec bor (zamenjava A->B prek stare kode) -> velja tabela
+      r = await nova(IT, "luka", { title: "Neskladje", assignee_user_ids: [ID.ana] }); const F3 = r.body.task.id;
+      await pool.query("UPDATE workspace_tasks SET assignee_user_id=$2 WHERE id=$1", [F3, ID.bor]);
+      r = await api("GET", `/workspace/tasks/${F3}`, Z("ana"));
+      assert(JSON.stringify(ids(r.body.task)) === JSON.stringify([ID.ana]), "neskladje: velja tabela", r.body.task.assignees);
+    }
+
+    console.log("\n# 12. Izbris racuna nosilca hkrati s PATCH/POST z vec nosilci (brez zastoja 40P01)");
+    {
+      const idsIzbrisani = [];
+      for (let krog = 0; krog < 2; krog++) {   // DELETE /me ima omejevalnik 5/h (brisan v razdelku 8 + 2 na krog)
+        const U = [];
+        for (let i = 0; i < 4; i++) {
+          const t = zeton(`r${krog}u${i}@outly.si`, uuid(200 + krog * 10 + i)); const m = await api("GET", "/me", t); U.push({ t, id: m.body.id });
+          await api("PUT", A + `/sections/${IT}/access`, Z("admin"), { user_id: m.body.id, level: "member" });
+        }
+        const ra = (await nova(IT, "luka", { title: "Tekma 1", assignee_user_ids: [U[0].id, U[1].id, U[2].id] })).body.task.id;
+        const rb = (await nova(IT, "luka", { title: "Tekma 2", assignee_user_ids: [U[0].id, U[3].id] })).body.task.id;
+        const zahtevki = [
+          api("DELETE", "/me", U[0].t, { password: "x" }), api("DELETE", "/me", U[1].t, { password: "x" }),
+          patch(ra, "luka", { assignee_user_ids: [U[0].id, U[1].id, U[3].id] }), patch(rb, "ana", { assignee_user_ids: [U[3].id, U[0].id, U[2].id] }),
+          nova(IT, "bor", { title: "Tekma 3", assignee_user_ids: [U[0].id, U[2].id, U[3].id] }), nova(IT, "bor", { title: "Tekma 4", assignee_user_ids: [U[1].id, U[3].id] }),
+          patch(ra, "luka", { assignee_user_ids: [U[2].id, U[1].id] }),
+        ];
+        const rez = await Promise.all(zahtevki);
+        assert(rez.slice(0, 2).every((x) => x.status === 200 || x.status === 204), `krog ${krog}: oba izbrisa racuna uspesna`, rez.slice(0, 2).map((x) => x.status));
+        assert(rez.slice(2).every((x) => [200, 201, 400].includes(x.status) && (x.status !== 400 || x.body.error === "assignee_no_access")), `krog ${krog}: PATCH/POST 200/201 ali 400 assignee_no_access (nikoli 500)`, rez.slice(2).map((x) => [x.status, x.body.error]));
+        idsIzbrisani.push(U[0].id, U[1].id);
+      }
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_task_assignees WHERE user_id = ANY($1::int[])", [idsIzbrisani])).rows[0].n === 0, "po koncu ni vrstice izbrisanih uporabnikov v tabeli nosilcev");
+      assert((await pool.query(`SELECT count(*)::int AS n FROM workspace_tasks t WHERE t.assignee_user_id IS DISTINCT FROM
+        (SELECT a.user_id FROM workspace_task_assignees a WHERE a.task_id = t.id ORDER BY a.created_at, a.user_id LIMIT 1)
+        AND EXISTS (SELECT 1 FROM workspace_task_assignees a WHERE a.task_id = t.id) AND t.title <> 'Neskladje'`)).rows[0].n === 0, "stolpec assignee_user_id = prvi nosilec za vse naloge z nosilci");
+      assert((await pool.query("SELECT count(*)::int AS n FROM workspace_tasks WHERE assignee_user_id = ANY($1::int[])", [idsIzbrisani])).rows[0].n === 0, "noben stolpec ne kaze na izbrisanega");
+      assert(!/40P01|deadlock|zastoj/i.test(log), "dnevnik procesa brez zastoja", log.split("\n").filter((x) => /40P01|deadlock/i.test(x)).slice(0, 3));
+      // added_by izbrisanega, ki ga je tekma pustila: delavec ga pocisti (kot actor_user_id obvestil)
+      const T0 = (await nova(IT, "luka", { title: "added_by", assignee_user_ids: [ID.ana] })).body.task.id;
+      await pool.query("UPDATE workspace_task_assignees SET added_by = 99999999 WHERE task_id=$1", [T0]);
+      const obv3 = require("../workspace_obvestila").ustvari({ pool, push: { javniKljuc: null } });
+      await obv3.krog(new Date("2027-04-09T02:00:00Z"));
+      assert((await pool.query("SELECT added_by FROM workspace_task_assignees WHERE task_id=$1", [T0])).rows[0].added_by === null, "delavec: added_by neobstojecega uporabnika -> NULL");
+      assert((await pool.query("SELECT added_by FROM workspace_task_assignees WHERE task_id=$1", [T0])).rowCount === 1, "vrstica nosilca ostane");
+    }
+
+    console.log("\n# 13. Obstojeci nosilec brez dostopa ostane, ko PATCH seznam ohrani");
+    {
+      r = await nova(IT, "luka", { title: "Brez dostopa", assignee_user_ids: [ID.ana, ID.dva] }); const K = r.body.task.id;
+      await pool.query("DELETE FROM workspace_access WHERE section_id=$1 AND user_id=$2", [IT, ID.dva]);
+      const prK = (await objav(K)).length;
+      r = await patch(K, "luka", { assignee_user_ids: [ID.dva, ID.ana, ID.bor] });
+      assert(r.status === 200 && JSON.stringify((await nosilci(K)).sort()) === JSON.stringify([ID.ana, ID.dva, ID.bor].sort()), "dva (brez dostopa) ostane, bor je dodan", r.body);
+      o = (await objav(K)).slice(prK);
+      assert(o.length === 1 && o[0].to_user_id === ID.bor, "objava samo za novega (bor)", o);
+      r = await patch(K, "luka", { assignee_user_ids: [ID.ana, ID.bor, ID.tujec] });
+      assert(r.status === 400 && r.body.error === "assignee_no_access", "nov brez dostopa ostane zavrnjen", r.body);
+      r = await patch(K, "luka", { assignee_user_ids: [ID.ana] });
+      assert(r.status === 200 && JSON.stringify(await nosilci(K)) === JSON.stringify([ID.ana]), "nosilca brez dostopa je mogoce odstraniti", r.body);
+      await dostop(IT, "dva", "member");
+    }
+
     console.log("\n# 10. Varnost in higiena");
     const izvor = fs.readFileSync(path.join(KOREN, "workspace.js"), "utf8");
     assert(!/skenPool|requireAuthSken/.test(izvor.split("\n").filter((v) => !/^\s*(\/\/|\*|\/\*)/.test(v)).join("\n")), "workspace.js (brez komentarjev) ne uporablja skenPool");

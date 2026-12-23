@@ -231,7 +231,8 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
           WHERE a.task_id = ANY($1::int[]) ORDER BY a.task_id, a.created_at, a.user_id`, [ids]);
       for (const x of n.rows) { if (!po.has(x.task_id)) po.set(x.task_id, []); po.get(x.task_id).push(oseba(x.user_id, x.username)); }
     }
-    for (const r of vrstice) r.nosilci = po.get(r.id) || [];
+    // Med deployem ali po vrnitvi na staro kodo stara instanca zapise samo stolpec: prazna tabela + stolpec = edini nosilec. Neprazna tabela vedno velja (zamenjava prek stare kode ostane neopazena).
+    for (const r of vrstice) r.nosilci = po.get(r.id) || (r.assignee_user_id === null || r.assignee_user_id === undefined ? [] : [oseba(r.assignee_user_id, r.assignee_username)]);
     return vrstice;
   }
   async function nalogaIzBaze(c, nalogaId, dodatniStolpci = "") {
@@ -247,8 +248,17 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
   }
   // Nastavi nosilce naloge na `seznam` (zaklep vrstice naloge ze drzimo): odstranjeni se pobrisejo, novi dodajo (obstojeci obdrzijo mesto in cas), assignee_user_id = prvi.
   // Vrne { dodani, odstranjeni }. Novi dobijo created_at = NOW() + ord mikrosekund, da se vrstni red iz zahtevka ohrani.
+  // Obstojeci nosilci v vrstnem redu dodajanja. Prazna tabela + stolpec (zapis stare kode) = [stolpec]; v tem primeru se stolpec PREPISE v tabelo (prvi), da je od tu naprej tabela resnica.
+  async function trenutniNosilci(c, nalogaId) {
+    const t = (await c.query("SELECT user_id FROM workspace_task_assignees WHERE task_id = $1 ORDER BY created_at, user_id", [nalogaId])).rows.map((x) => x.user_id);
+    if (t.length) return t;
+    const st = (await c.query("SELECT assignee_user_id, created_at FROM workspace_tasks WHERE id = $1", [nalogaId])).rows[0];
+    if (!st || st.assignee_user_id === null) return [];
+    await c.query("INSERT INTO workspace_task_assignees (task_id, user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT (task_id, user_id) DO NOTHING", [nalogaId, st.assignee_user_id, st.created_at]);
+    return [st.assignee_user_id];
+  }
   async function nastaviNosilce(c, nalogaId, seznam, kdo) {
-    const trenutni = (await c.query("SELECT user_id FROM workspace_task_assignees WHERE task_id = $1", [nalogaId])).rows.map((x) => x.user_id);
+    const trenutni = await trenutniNosilci(c, nalogaId);
     const odstranjeni = trenutni.filter((u) => !seznam.includes(u)), dodani = seznam.filter((u) => !trenutni.includes(u));
     if (odstranjeni.length) await c.query("DELETE FROM workspace_task_assignees WHERE task_id = $1 AND user_id = ANY($2::int[])", [nalogaId, odstranjeni]);
     if (dodani.length) await c.query(
@@ -291,8 +301,13 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
            FROM workspace_tasks t WHERE t.section_id = ANY($1::int[]) AND t.deleted_at IS NULL GROUP BY t.section_id`, [ids]);
       // »Moje odprte« (083): naloge, kjer sem med nosilci (indeks workspace_task_assignees_user_idx), glavne in podnaloge.
       const moje = await c.query(
-        `SELECT t.section_id, COUNT(*)::int AS n FROM workspace_task_assignees a JOIN workspace_tasks t ON t.id = a.task_id
-          WHERE a.user_id = $2 AND t.section_id = ANY($1::int[]) AND t.deleted_at IS NULL AND t.status <> 'done' GROUP BY t.section_id`, [ids, uid]);
+        `SELECT x.section_id, COUNT(*)::int AS n FROM (
+           SELECT t.id, t.section_id FROM workspace_task_assignees a JOIN workspace_tasks t ON t.id = a.task_id
+            WHERE a.user_id = $2 AND t.section_id = ANY($1::int[]) AND t.deleted_at IS NULL AND t.status <> 'done'
+           UNION   -- zapis stare kode: samo stolpec, tabela prazna
+           SELECT t.id, t.section_id FROM workspace_tasks t
+            WHERE t.assignee_user_id = $2 AND t.section_id = ANY($1::int[]) AND t.deleted_at IS NULL AND t.status <> 'done'
+              AND NOT EXISTS (SELECT 1 FROM workspace_task_assignees a WHERE a.task_id = t.id)) x GROUP BY x.section_id`, [ids, uid]);
       const po = new Map(st.rows.map((x) => [x.section_id, { ...x, my_open: 0 }]));
       for (const m of moje.rows) { if (!po.has(m.section_id)) po.set(m.section_id, { todo: 0, doing: 0, review: 0, done: 0 }); po.get(m.section_id).my_open = m.n; }
       return raz.rows.map((s) => {
@@ -308,7 +323,8 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
     const uid = req.user.userId;
     const r = await vTransakciji(false, async (c) => obogati(c, (await c.query(
       `SELECT ${NALOGA_STOLPCI}, s.name AS section_name ${NALOGA_IZ} JOIN workspace_sections s ON s.id = t.section_id
-        WHERE t.id IN (SELECT a2.task_id FROM workspace_task_assignees a2 WHERE a2.user_id = $1) AND t.deleted_at IS NULL AND t.status <> 'done' AND s.archived_at IS NULL
+        WHERE (t.id IN (SELECT a2.task_id FROM workspace_task_assignees a2 WHERE a2.user_id = $1)
+               OR (t.assignee_user_id = $1 AND NOT EXISTS (SELECT 1 FROM workspace_task_assignees a3 WHERE a3.task_id = t.id))) AND t.deleted_at IS NULL AND t.status <> 'done' AND s.archived_at IS NULL
           AND ($2::boolean OR EXISTS (SELECT 1 FROM workspace_access a WHERE a.section_id = t.section_id AND a.user_id = $1))
         ORDER BY t.due_date NULLS LAST, t.updated_at DESC LIMIT ${NAJVEC_MOJIH}`, [uid, jeAdmin(req)])).rows));
     return res.json({ tasks: r.map((x) => nalogaJson(x, { section_id: x.section_id, section_name: x.section_name })) });
@@ -456,7 +472,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       if (b.status !== undefined) { novStatus = status(b.status); if (novStatus !== star.status) spremembe.status = novStatus; }
       let poljeNosilcev = null, trenutni = [];
       if (b.assignee_user_ids !== undefined || b.assignee_user_id !== undefined) {
-        trenutni = (await c.query("SELECT user_id FROM workspace_task_assignees WHERE task_id = $1 ORDER BY created_at, user_id", [id])).rows.map((x) => x.user_id);
+        trenutni = await trenutniNosilci(c, id);
         if (b.assignee_user_ids !== undefined) { poljeNosilcev = "assignee_user_ids"; novSeznam = seznamNosilcev(b.assignee_user_ids, "assignee_user_ids"); }
         else {   // star odjemalec: null = brez nosilcev; X = ce je ze prvi, brez spremembe, sicer [X]
           poljeNosilcev = "assignee_user_id";
@@ -526,6 +542,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       if (!d) throw nenajdeno();
       naloga = d.naloga;
       nosilciNaloge = (await c.query("SELECT user_id FROM workspace_task_assignees WHERE task_id = $1 ORDER BY created_at, user_id", [id])).rows.map((x) => x.user_id);   // 083: vsi nosilci
+      if (!nosilciNaloge.length && naloga.assignee_user_id !== null) nosilciNaloge = [naloga.assignee_user_id];   // zapis stare kode: samo stolpec
       if (typeof b.kind !== "string" || !VRSTE_OBJAV.includes(b.kind)) throw neveljavno("kind", "kind must be comment, submission or note.");   // tudi `status` (sistemska)
       if (b.kind === "note" && !d.vodja) throw new NapakaPoti(403, { error: "lead_only", message: "Only a lead can add a note." });
       const telo = izbirnoBesedilo(b.body, "body", { max: MEJE.besedilo, vecVrstic: true });

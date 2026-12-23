@@ -1737,7 +1737,7 @@ app.delete("/me", requireAuth, omeji({ kljuc: "delete", najvec: 5, oknoSekund: 3
       //      dodelitev in avtorstvo postanejo NULL (»izbrisan uporabnik«); besedilo objav ostane. Vse po indeksih (workspace_*_idx), v isti transakciji kot DELETE FROM users.
       await odjemalec.query("DELETE FROM workspace_access WHERE user_id = $1", [req.user.userId]);
       // Zaklep vrstic nalog po NARASCAJOCEM id (isti vrstni red kot DELETE /workspace/tasks/:id pri brisanju glavne s podnalogami), sicer hkratni izbris glavne in racuna avtorja/dodeljenega naredi zastoj 40P01.
-      await odjemalec.query("SELECT t.id FROM workspace_tasks t WHERE t.created_by = $1 OR t.id IN (SELECT a.task_id FROM workspace_task_assignees a WHERE a.user_id = $1) ORDER BY t.id FOR UPDATE OF t", [req.user.userId]);
+      await odjemalec.query("SELECT t.id FROM workspace_tasks t WHERE t.created_by = $1 OR t.assignee_user_id = $1 OR t.id IN (SELECT a.task_id FROM workspace_task_assignees a WHERE a.user_id = $1) ORDER BY t.id FOR UPDATE OF t", [req.user.userId]);
       // 083 (I75): nosilec je lahko eden od vec; vrstice nosilca se pobrisejo, assignee_user_id (= prvi nosilec) pa postane naslednji nosilec ali NULL. added_by drugih vrstic -> NULL.
       await odjemalec.query("DELETE FROM workspace_task_assignees WHERE user_id = $1", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_task_assignees SET added_by = NULL WHERE added_by = $1", [req.user.userId]);

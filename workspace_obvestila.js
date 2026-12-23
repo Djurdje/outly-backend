@@ -123,7 +123,10 @@ function ustvari({ pool, push, log = console }) {
     if (ura >= URA_OD && ura < URA_DO) {
       const r = await kratko((c) => c.query(
         `INSERT INTO workspace_notifications (user_id, kind, task_id, due_date, created_at)
-         SELECT a.user_id, 'due', t.id, t.due_date, $1::timestamptz FROM workspace_tasks t JOIN workspace_task_assignees a ON a.task_id = t.id JOIN users u ON u.id = a.user_id JOIN workspace_sections s ON s.id = t.section_id
+         SELECT a.user_id, 'due', t.id, t.due_date, $1::timestamptz FROM workspace_tasks t
+           JOIN LATERAL (SELECT x.user_id FROM workspace_task_assignees x WHERE x.task_id = t.id
+                         UNION ALL SELECT t.assignee_user_id WHERE t.assignee_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM workspace_task_assignees y WHERE y.task_id = t.id)) a ON TRUE   -- stolpec = nosilec stare kode (prazna tabela)
+           JOIN users u ON u.id = a.user_id JOIN workspace_sections s ON s.id = t.section_id
           WHERE t.due_date = (($1::timestamptz AT TIME ZONE '${PASMO}')::date + 1) AND t.due_date IS NOT NULL AND t.status <> 'done' AND t.deleted_at IS NULL AND s.archived_at IS NULL
             AND ${DOSTOP("u.id", "u.role", "t.section_id")}
             AND NOT EXISTS (SELECT 1 FROM workspace_notifications n WHERE n.task_id = t.id AND n.user_id = a.user_id AND n.kind = 'due' AND n.due_date = t.due_date)
@@ -135,6 +138,8 @@ function ustvari({ pool, push, log = console }) {
     // Izbris racuna, med katerim je isti uporabnik v drugem zavihku prijavil napravo (ali je nastalo obvestilo): DELETE /me vrstice se ni videl. Tu se pobrise.
     await kratko((c) => c.query("DELETE FROM workspace_push_subscriptions d WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = d.user_id)"));
     await kratko((c) => c.query("DELETE FROM workspace_notifications n WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = n.user_id)"));
+    // added_by nosilca: PATCH hkrati z izbrisom racuna avtorja dodelitve lahko pusti ID izbrisanega (DELETE /me ga ne vidi); delni indeks workspace_task_assignees_added_by_idx.
+    await kratko((c) => c.query("UPDATE workspace_task_assignees a SET added_by = NULL WHERE a.added_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = a.added_by)"));
     await kratko((c) => c.query("UPDATE workspace_notifications n SET actor_user_id = NULL WHERE n.actor_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = n.actor_user_id)"));
     return novih;
   }
