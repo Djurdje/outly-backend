@@ -376,6 +376,20 @@ async function api(method, p, token, body) {
       await obv3.krog(new Date("2027-04-09T02:00:00Z"));
       assert((await pool.query("SELECT added_by FROM workspace_task_assignees WHERE task_id=$1", [T0])).rows[0].added_by === null, "delavec: added_by neobstojecega uporabnika -> NULL");
       assert((await pool.query("SELECT added_by FROM workspace_task_assignees WHERE task_id=$1", [T0])).rowCount === 1, "vrstica nosilca ostane");
+      // #468 N5: vrstica, ki jo prav zdaj drzi druga transakcija (PATCH), delavca ne ustavi (brez cakanja, brez moznosti 40P01); pocisti jo naslednji krog
+      const T1 = (await nova(IT, "luka", { title: "added_by zaklenjena", assignee_user_ids: [ID.ana, ID.bor] })).body.task.id;
+      await pool.query("UPDATE workspace_task_assignees SET added_by = 99999999 WHERE task_id=$1", [T1]);
+      const added = async () => (await pool.query("SELECT added_by FROM workspace_task_assignees WHERE task_id=$1 ORDER BY user_id = $2", [T1, ID.ana])).rows.map((x) => x.added_by);
+      const drzi = await pool.connect();
+      try {
+        await drzi.query("BEGIN");
+        await drzi.query("SELECT 1 FROM workspace_task_assignees WHERE task_id=$1 AND user_id=$2 FOR UPDATE", [T1, ID.ana]);
+        const napaka = await obv3.krog(new Date("2027-04-09T02:00:00Z")).then(() => null, (e) => e.code || e.message);
+        assert(napaka === null, "delavec: zaklenjena vrstica nosilca ga ne ustavi", napaka);
+        assert(JSON.stringify(await added()) === JSON.stringify([null, 99999999]), "delavec: prosta vrstica pociscena, zaklenjena preskocena", await added());
+      } finally { await drzi.query("ROLLBACK").catch(() => {}); drzi.release(); }
+      await obv3.krog(new Date("2027-04-09T02:00:00Z"));
+      assert(JSON.stringify(await added()) === JSON.stringify([null, null]), "delavec: naslednji krog pocisti se preskoceno vrstico", await added());
     }
 
     console.log("\n# 13. Obstojeci nosilec brez dostopa ostane, ko PATCH seznam ohrani");
