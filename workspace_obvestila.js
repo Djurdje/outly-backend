@@ -10,7 +10,7 @@
  *   POST /workspace/push/unsubscribe         { endpoint } -> 204
  *
  * Kdaj in komu: assigned = novo dodani nosilci; comment/submission/note = vsi nosilci in avtor naloge; review in done (narejeno) = vodje razdelka (ce jih ni, admini); due = vsak nosilec posebej, dan pred rokom.
- * done: ce je naloga spet odprta, obvestila ni (ne v zvoncku ne na napravi); dokler je prejsnje o isti nalogi neprebrano, novega ni (pomotoma odkljukano in vrnjeno).
+ * done: ce je naloga spet odprta, ga v zvoncku ni in se ne poslje (ze dostavljen push ostane na napravi). Novo done zamenja vsa prejsnja o isti nalogi (eno v zvoncku, prava oseba in cas) in VEDNO poslje push.
  * Nikoli tistemu, ki je dejanje naredil. Prejemnik mora imeti dostop do razdelka OB POSILJANJU in ob branju (vrstica v workspace_access ali vloga admin).
  *
  * Zanesljivost: `sprozi` se klice PO commitu dejanja, brez await, in nikoli ne vrze: izpad obvestil ne podre in ne upocasni dela z nalogami.
@@ -102,12 +102,14 @@ function ustvari({ pool, push, log = console }) {
         ? `u.id = ANY($5::int[]) AND ${DOSTOP("u.id", "u.role", "$6::int")}`
         : `CASE WHEN EXISTS (SELECT 1 FROM workspace_access x WHERE x.section_id = $6::int AND x.level = 'lead')
                 THEN EXISTS (SELECT 1 FROM workspace_access x WHERE x.section_id = $6::int AND x.level = 'lead' AND x.user_id = u.id) ELSE u.role = 'admin' END AND $5::int[] IS NULL`;
-      const r = await kratko((c) => c.query(
-        `INSERT INTO workspace_notifications (user_id, kind, task_id, post_id, actor_user_id)
-         SELECT u.id, $1::text, $2::int, $3::int, $4::int FROM users u WHERE ${izbor} AND u.id <> $4::int
-            AND ($1::text <> 'done' OR NOT EXISTS (SELECT 1 FROM workspace_notifications x WHERE x.user_id = u.id AND x.task_id = $2::int AND x.kind = 'done' AND x.read_at IS NULL))
-          ORDER BY u.id LIMIT ${NAJVEC_PREJEMNIKOV} RETURNING id`,
-        [d.kind, nalogaId, d.postId || null, kdo, komu, razdelekId]));
+      const r = await kratko(async (c) => {
+        // Vsem prejemnikom, tudi tistemu, ki je nalogo zdaj koncal sam: sicer bi mu staro tuje obvestilo ozivelo (VIDNA_KJER).
+        if (d.kind === "done") await c.query("DELETE FROM workspace_notifications WHERE task_id = $1 AND kind = 'done'", [nalogaId]);
+        return c.query(
+          `INSERT INTO workspace_notifications (user_id, kind, task_id, post_id, actor_user_id)
+           SELECT u.id, $1, $2::int, $3::int, $4::int FROM users u WHERE ${izbor} AND u.id <> $4::int ORDER BY u.id LIMIT ${NAJVEC_PREJEMNIKOV} RETURNING id`,
+          [d.kind, nalogaId, d.postId || null, kdo, komu, razdelekId]);
+      });
       ids.push(...r.rows.map((x) => x.id));
     }
     await posljiPush(ids);
