@@ -139,7 +139,12 @@ function ustvari({ pool, push, log = console }) {
     await kratko((c) => c.query("DELETE FROM workspace_push_subscriptions d WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = d.user_id)"));
     await kratko((c) => c.query("DELETE FROM workspace_notifications n WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = n.user_id)"));
     // added_by nosilca: PATCH hkrati z izbrisom racuna avtorja dodelitve lahko pusti ID izbrisanega (DELETE /me ga ne vidi); delni indeks workspace_task_assignees_added_by_idx.
-    await kratko((c) => c.query("UPDATE workspace_task_assignees a SET added_by = NULL WHERE a.added_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = a.added_by)"));
+    // SKIP LOCKED (#468): vrstico, ki jo prav zdaj drzi PATCH, preskoci (naslednji krog); delavec na zaklep ne caka, zato s PATCH-em ne more v 40P01.
+    await kratko((c) => c.query(
+      `WITH osirotele AS MATERIALIZED (
+         SELECT a.task_id, a.user_id FROM workspace_task_assignees a WHERE a.added_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = a.added_by)
+          ORDER BY a.task_id, a.user_id FOR UPDATE OF a SKIP LOCKED)
+       UPDATE workspace_task_assignees a SET added_by = NULL FROM osirotele o WHERE a.task_id = o.task_id AND a.user_id = o.user_id`));
     await kratko((c) => c.query("UPDATE workspace_notifications n SET actor_user_id = NULL WHERE n.actor_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = n.actor_user_id)"));
     return novih;
   }
