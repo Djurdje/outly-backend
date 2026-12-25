@@ -4308,6 +4308,18 @@ ON CONFLICT (task_id, user_id) DO NOTHING;
 
 COMMENT ON TABLE workspace_task_assignees IS 'Delovni prostor (083, I75): nosilci naloge (0-10); user_id/added_by brez tujega kljuca na users. workspace_tasks.assignee_user_id = prvi nosilec (created_at, user_id) ali NULL.';
 
+-- 084_workspace_narejeno.sql
+-- DELOVNI PROSTOR: OBVESTILO OB »NAREJENO« (Martin 24. 12. 2026 v seji https://claude.ai/code/session_01HirCpUvSZ6SAAb2t5BAcBT: »Obvesti tudi vodjo«, outly-backend#471; ARCHITECTURE I76).
+-- workspace_notifications.kind dobi vrednost 'done' (vodja razdelka izve, da je naloga narejena). SAMO SIRITEV pogoja CHECK: noben podatek se ne spremeni in ne izbrise.
+-- DEPLOY / POT NAZAJ: stara koda vrste 'done' ne pise; ce jo prebere (revert kode), jo odjemalec pokaze kot »Obvestilo«. Migracije ob vrnitvi kode ni treba razveljaviti.
+-- lock_timeout 800 ms kot 068-083 (migrate.js ob izteku ponovi); tabela je majhna (hramba 90 dni), preverba pogoja je hipna.
+
+SET LOCAL lock_timeout = '800ms';
+
+ALTER TABLE workspace_notifications DROP CONSTRAINT IF EXISTS workspace_notifications_kind_check;
+ALTER TABLE workspace_notifications ADD CONSTRAINT workspace_notifications_kind_check
+    CHECK (kind IN ('assigned', 'comment', 'submission', 'note', 'review', 'done', 'due'));
+
 
 -- =============================================================================
 -- Vpis v evidenco
@@ -4394,7 +4406,8 @@ INSERT INTO schema_migrations (datoteka, odtis) VALUES
     ('080_workspace.sql', '8b7fac99d3423eb7'),
     ('081_workspace_podnaloge.sql', 'bd8c760ae005938d'),
     ('082_workspace_obvestila.sql', 'cc73dd829ecd14d9'),
-    ('083_workspace_nosilci.sql', '2bd8964a57de4bb6')
+    ('083_workspace_nosilci.sql', '2bd8964a57de4bb6'),
+    ('084_workspace_narejeno.sql', '505a5e19fc8dd0ea')
 ON CONFLICT (datoteka) DO NOTHING;
 
 COMMIT;

@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Vir resnice so migracije v db/migracije/ (poganja jih db/migrate.js ob vsakem
 -- deployu). Ta datoteka je izvoz sheme (pg_dump --schema-only) iz baze, na
--- kateri so bile pognane vse migracije 000–083, in sluzi samo za branje:
+-- kateri so bile pognane vse migracije 000–084, in sluzi samo za branje:
 -- da je struktura vidna na enem mestu in da se baze ne da izgubiti.
 --
 -- Osvezi po vsaki novi migraciji:
@@ -2492,7 +2492,7 @@ CREATE TABLE public.workspace_notifications (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     read_at timestamp with time zone,
     CONSTRAINT workspace_notifications_due_chk CHECK (((kind = 'due'::text) = (due_date IS NOT NULL))),
-    CONSTRAINT workspace_notifications_kind_check CHECK ((kind = ANY (ARRAY['assigned'::text, 'comment'::text, 'submission'::text, 'note'::text, 'review'::text, 'due'::text])))
+    CONSTRAINT workspace_notifications_kind_check CHECK ((kind = ANY (ARRAY['assigned'::text, 'comment'::text, 'submission'::text, 'note'::text, 'review'::text, 'done'::text, 'due'::text])))
 );
 
 

@@ -178,6 +178,51 @@ const pushServer = http.createServer((req, res) => {
     n0 = await vrstic(); await api("PATCH", `/workspace/tasks/${N.id}`, T.luka, { assignee_user_id: null }); await spi(150);
     assert(await vrstic() === n0, "odvzem nosilca: brez obvestila");
 
+    console.log("\n# 4b. Narejeno: vodja razdelka izve (Martin 24. 12. 2026)");
+    prejeto.length = 0;
+    const D1 = await novaNaloga("ana", { title: "Rezerviraj DJ-a" });
+    const narejena = async (k, id) => (await zvonec(k)).notifications.filter((x) => x.kind === "done" && x.task.id === id);
+    const adminPrej = (await zvonec("admin")).unread, borPrej = (await zvonec("bor")).unread;
+    await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "done" });
+    p = await cakajPush(L, "Naloga je narejena"); o = p && L.odpri(p.telo);
+    assert(o && o.body === "@ana: Rezerviraj DJ-a" && o.task_id === D1.id, "narejeno: vodja dobi push", o);
+    assert((await narejena("luka", D1.id)).length === 1 && (await narejena("ana", D1.id)).length === 0, "narejeno: v zvoncku vodje, kdor je oznacil, nic");
+    assert((await zvonec("admin")).unread === adminPrej && (await zvonec("bor")).unread === borPrej, "narejeno: admin (razdelek ima vodjo) in drug clan nic");
+    let lukaN = (await zvonec("luka")).unread;
+    await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "todo" });
+    assert((await narejena("luka", D1.id)).length === 0 && (await zvonec("luka")).unread === lukaN - 1, "razveljavljeno: obvestilo izgine iz zvoncka in stevca");
+    // Drug clan nalogo konca pozneje, prejsnje obvestilo je se neprebrano: vodja MORA izvedeti, z novo osebo (pregled #470, S1).
+    const staroId = (await pool.query("SELECT id FROM workspace_notifications WHERE kind = 'done' AND task_id = $1", [D1.id])).rows[0].id;
+    prejeto.length = 0;
+    await api("PATCH", `/workspace/tasks/${D1.id}`, T.bor, { status: "done" });
+    p = await cakajPush(L, "Naloga je narejena"); o = p && L.odpri(p.telo);
+    let dn = await narejena("luka", D1.id);
+    assert(o && o.body === "@bor: Rezerviraj DJ-a", "znova narejeno, prejsnje neprebrano: nov push z novo osebo", o);
+    assert(dn.length === 1 && dn[0].actor.username === "bor" && dn[0].id > staroId && !dn[0].read && (await zvonec("luka")).unread === lukaN, "v zvoncku eno obvestilo, z novo osebo in casom", dn);
+    // Vodja sam odpre in sam konca: tuje staro obvestilo ne sme oziveti (S2).
+    await api("PATCH", `/workspace/tasks/${D1.id}`, T.luka, { status: "todo" }); await api("PATCH", `/workspace/tasks/${D1.id}`, T.luka, { status: "done" });
+    assert(await pocakaj(async () => (await pool.query("SELECT 1 FROM workspace_notifications WHERE kind = 'done' AND task_id = $1", [D1.id])).rowCount === 0), "vodja konca sam: staro obvestilo o isti nalogi se odstrani");
+    assert((await narejena("luka", D1.id)).length === 0, "vodja konca sam: v zvoncku nic");
+    // Zelo hitro narejeno -> vrnjeno -> narejeno: zadnji push mora priti (N1).
+    for (let i = 0; i < 5; i++) {
+      await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "todo" }); await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "done" });
+    }
+    p = await pocakaj(async () => { const v = (await narejena("luka", D1.id))[0]; return v && prejeto.find((x) => x.ime === "luka" && L.odpri(x.telo).id === v.id); });
+    assert(p, "hitro preklapljanje: za obvestilo v zvoncku je prisel tudi push");
+    await api("POST", "/workspace/notifications/read", T.luka, { task_id: D1.id });
+    await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "doing" }); await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "done" });
+    assert(await pocakaj(async () => { const v = await narejena("luka", D1.id); return v.length === 1 && !v[0].read; }), "ponovno narejeno po branju: eno, neprebrano");
+    n0 = await vrstic(); await api("PATCH", `/workspace/tasks/${D1.id}`, T.ana, { status: "done" });
+    const D2 = await novaNaloga("ana", { title: "Vodja sam" }); await api("PATCH", `/workspace/tasks/${D2.id}`, T.luka, { status: "done" }); await spi(200);
+    assert(await vrstic() === n0, "ista vrednost in vodja, ki nalogo konca sam: brez obvestila");
+    const D3 = await novaNaloga("ana", { title: "Podnaloga", parent_task_id: D2.id }); await api("PATCH", `/workspace/tasks/${D3.id}`, T.bor, { status: "done" });
+    assert(await pocakaj(async () => (await narejena("luka", D3.id)).length === 1), "podnaloga: vodja izve");
+    const D4 = await novaNaloga("ana", { title: "Ze narejeno", status: "done" });
+    assert(await pocakaj(async () => (await narejena("luka", D4.id)).length === 1), "ustvarjena kot narejena: vodja izve");
+    await api("PATCH", `/workspace/tasks/${B.id}`, T.ana, { status: "done" });
+    assert(await pocakaj(async () => (await narejena("admin", B.id)).length === 1), "razdelek brez vodje: dobi admin (kot pregled)");
+    await pool.query("DELETE FROM workspace_notifications WHERE kind = 'done'"); prejeto.length = 0;
+
     console.log("\n# 5. Branje: samo svoje, po nalogi in do id-ja");
     z = await zvonec("ana"); const naj = z.notifications[0].id;
     assert(z.notifications.every((x, i, a) => !i || a[i - 1].id > x.id), "najnovejse najprej");

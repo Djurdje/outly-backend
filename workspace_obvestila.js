@@ -9,7 +9,8 @@
  *   POST /workspace/push/subscriptions       { endpoint, keys: { p256dh, auth } } -> 201 { ok: true }; ob PRVI prijavi naprave pride potrditveno obvestilo; tuja naprava z drugimi kljuci 409 device_taken
  *   POST /workspace/push/unsubscribe         { endpoint } -> 204
  *
- * Kdaj in komu: assigned = novo dodani nosilci; comment/submission/note = vsi nosilci in avtor naloge; review = vodje razdelka (ce jih ni, admini); due = vsak nosilec posebej, dan pred rokom.
+ * Kdaj in komu: assigned = novo dodani nosilci; comment/submission/note = vsi nosilci in avtor naloge; review in done (narejeno) = vodje razdelka (ce jih ni, admini); due = vsak nosilec posebej, dan pred rokom.
+ * done: ce je naloga spet odprta, ga v zvoncku ni in se ne poslje (ze dostavljen push ostane na napravi). Novo done zamenja vsa prejsnja o isti nalogi (eno v zvoncku, prava oseba in cas) in VEDNO poslje push.
  * Nikoli tistemu, ki je dejanje naredil. Prejemnik mora imeti dostop do razdelka OB POSILJANJU in ob branju (vrstica v workspace_access ali vloga admin).
  *
  * Zanesljivost: `sprozi` se klice PO commitu dejanja, brez await, in nikoli ne vrze: izpad obvestil ne podre in ne upocasni dela z nalogami.
@@ -21,7 +22,7 @@ const URA_OD = 9, URA_DO = 20;       // opomnik na rok samo podnevi (lokalni cas
 const SKUPINA = 10;                  // toliko pošiljk hkrati
 const MEJA_POIZVEDBE_MS = 5000, MEJA_ZAKLEPA_MS = 1000;
 const IZSEK = 140;                   // znakov besedila objave v obvestilu
-const NASLOVI = { assigned: "Nova naloga zate", comment: "Nov komentar", submission: "Oddano delo", note: "Opomba vodje", review: "Naloga čaka na pregled", due: "Jutri poteče rok" };
+const NASLOVI = { assigned: "Nova naloga zate", comment: "Nov komentar", submission: "Oddano delo", note: "Opomba vodje", review: "Naloga čaka na pregled", done: "Naloga je narejena", due: "Jutri poteče rok" };
 
 const skrajsaj = (s, n) => { const z = [...String(s || "").replace(/\s+/g, " ").trim()]; return z.length > n ? z.slice(0, n - 1).join("") + "…" : z.join(""); };
 
@@ -35,7 +36,7 @@ function ustvari({ pool, push, log = console }) {
     JOIN users u ON u.id = n.user_id
     LEFT JOIN users ua ON ua.id = n.actor_user_id
     LEFT JOIN workspace_posts p ON p.id = n.post_id`;
-  const VIDNA_KJER = `WHERE (n.post_id IS NULL OR p.deleted_at IS NULL) AND ${DOSTOP("n.user_id", "u.role", "t.section_id")}`;
+  const VIDNA_KJER = `WHERE (n.post_id IS NULL OR p.deleted_at IS NULL) AND (n.kind <> 'done' OR t.status = 'done') AND ${DOSTOP("n.user_id", "u.role", "t.section_id")}`;
   const VIDNA = `${VIDNA_OD} ${VIDNA_KJER}`;
 
   // Delo v ozadju: vsak korak je kratka transakcija z mejama, da cakanje na zaklep ne zasede glavnega poola (v njem tecejo tudi nakupi).
@@ -101,10 +102,14 @@ function ustvari({ pool, push, log = console }) {
         ? `u.id = ANY($5::int[]) AND ${DOSTOP("u.id", "u.role", "$6::int")}`
         : `CASE WHEN EXISTS (SELECT 1 FROM workspace_access x WHERE x.section_id = $6::int AND x.level = 'lead')
                 THEN EXISTS (SELECT 1 FROM workspace_access x WHERE x.section_id = $6::int AND x.level = 'lead' AND x.user_id = u.id) ELSE u.role = 'admin' END AND $5::int[] IS NULL`;
-      const r = await kratko((c) => c.query(
-        `INSERT INTO workspace_notifications (user_id, kind, task_id, post_id, actor_user_id)
-         SELECT u.id, $1, $2::int, $3::int, $4::int FROM users u WHERE ${izbor} AND u.id <> $4::int ORDER BY u.id LIMIT ${NAJVEC_PREJEMNIKOV} RETURNING id`,
-        [d.kind, nalogaId, d.postId || null, kdo, komu, razdelekId]));
+      const r = await kratko(async (c) => {
+        // Vsem prejemnikom, tudi tistemu, ki je nalogo zdaj koncal sam: sicer bi mu staro tuje obvestilo ozivelo (VIDNA_KJER).
+        if (d.kind === "done") await c.query("DELETE FROM workspace_notifications WHERE task_id = $1 AND kind = 'done'", [nalogaId]);
+        return c.query(
+          `INSERT INTO workspace_notifications (user_id, kind, task_id, post_id, actor_user_id)
+           SELECT u.id, $1, $2::int, $3::int, $4::int FROM users u WHERE ${izbor} AND u.id <> $4::int ORDER BY u.id LIMIT ${NAJVEC_PREJEMNIKOV} RETURNING id`,
+          [d.kind, nalogaId, d.postId || null, kdo, komu, razdelekId]);
+      });
       ids.push(...r.rows.map((x) => x.id));
     }
     await posljiPush(ids);

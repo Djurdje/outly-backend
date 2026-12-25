@@ -23,6 +23,7 @@ const { preveriUrl } = require("./url_polja");
 const { NEVIDNI } = require("./agent_predlogi");
 
 const STATUSI = ["todo", "doing", "review", "done"];
+const ZA_VODJO = ["review", "done"];   // ob teh statusih obvestilo vodjem razdelka (I76); vrsta obvestila = status
 const RAVNI = ["member", "lead"];
 const PRIORITETE = ["low", "normal", "high", "urgent"];   // v bazi SMALLINT 0..3 (indeks v tem seznamu); privzeto normal = 1
 const PRIVZETA_PRIORITETA = 1;
@@ -393,7 +394,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
       return nalogaJson(t, { section_id: id, section_name: razdelek.name, body: telo });
     });
     obvestila.sprozi({ nalogaId: nova.id, razdelekId: id, kdo: req.user.userId, dogodki: [   // po commitu, brez await (I76)
-      ...(nova.assignees.length ? [{ kind: "assigned", komu: nova.assignees.map((x) => x.user_id) }] : []), ...(nova.status === "review" ? [{ kind: "review", komu: "vodje" }] : [])] });
+      ...(nova.assignees.length ? [{ kind: "assigned", komu: nova.assignees.map((x) => x.user_id) }] : []), ...(ZA_VODJO.includes(nova.status) ? [{ kind: nova.status, komu: "vodje" }] : [])] });
     return res.status(201).json({ task: nova });
   }));
 
@@ -503,7 +504,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
           for (const u of dodani) await dodajSistemskoObjavo(c, id, req.user.userId, { field: "assignee", from_user_id: null, to_user_id: u });
           if (dodani.length) dogodki.push({ kind: "assigned", komu: dodani });   // assigned samo NOVO dodanim (I76)
         }
-        if (spremembe.status === "review") dogodki.push({ kind: "review", komu: "vodje" });
+        if (ZA_VODJO.includes(spremembe.status)) dogodki.push({ kind: spremembe.status, komu: "vodje" });
       }
       const t = await nalogaIzBaze(c, id);
       const telo = (await c.query("SELECT body FROM workspace_tasks WHERE id = $1", [id])).rows[0].body;
