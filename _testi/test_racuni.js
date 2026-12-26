@@ -537,8 +537,13 @@ async function ustavi(o) { if (!o || o.srv.exitCode !== null) return; const kone
         kupljeni.push(o.id);
       }
       assert(await cakaj(async () => P.visijo.length >= 4, 5000), "ponudnik visi: vsaj 4 hkratni klici v teku (RACUNI_VZPOREDNO)", P.visijo.length);
-      const vTx = (await pool.query("SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()")).rows[0].n;
-      assert(vTx === 0, "med klicem ponudnika nobena povezava ne caka v odprti transakciji", vTx);
+      // Kratka transakcija (nakup, pospravljalec) je med dvema stavkoma za hip »idle in transaction«, zato en sam posnetek ni dokaz (#320).
+      // Transakcija, odprta med klicem ponudnika, traja do roka klica (1200 ms): ista (pid + xact_start) je v VSEH posnetkih okna ~450 ms.
+      const odprteTx = async () => new Map((await pool.query(`SELECT pid || '/' || xact_start AS k, LEFT(query, 120) AS query FROM pg_stat_activity
+        WHERE datname = current_database() AND state LIKE 'idle in transaction%' AND xact_start IS NOT NULL AND pid <> pg_backend_pid()`)).rows.map((x) => [x.k, x.query]));
+      let vTx = await odprteTx();
+      for (let i = 1; i < 10 && vTx.size; i++) { await new Promise((r) => setTimeout(r, 50)); const zdaj = await odprteTx(); vTx = new Map([...vTx].filter(([k]) => zdaj.has(k))); }
+      assert(vTx.size === 0, "med klicem ponudnika nobena povezava ne caka v odprti transakciji", [...vTx]);
       const serial = (await pool.query("SELECT serial FROM tickets WHERE order_id=$1 LIMIT 1", [kupljeni[0]])).rows[0].serial;
       const casiS = [];
       for (let i = 0; i < 5; i++) { const t0 = Date.now(); const s = await api(bA, "POST", "/business/tickets/scan", T.lastnik2, { serial }, { "x-outly-club": "2" }); casiS.push(Date.now() - t0); if (![200, 409].includes(s.status)) casiS.push(99999); }
