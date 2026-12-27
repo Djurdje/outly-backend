@@ -1752,6 +1752,8 @@ app.delete("/me", requireAuth, omeji({ kljuc: "delete", najvec: 5, oknoSekund: 3
       await odjemalec.query("DELETE FROM workspace_push_subscriptions WHERE user_id = $1", [req.user.userId]);
       await odjemalec.query("DELETE FROM workspace_notifications WHERE user_id = $1", [req.user.userId]);
       await odjemalec.query("UPDATE workspace_notifications SET actor_user_id = NULL WHERE actor_user_id = $1", [req.user.userId]);
+      // Skupni koledar ekipe (085, I77): vnos ostane, avtorja ni vec.
+      await odjemalec.query("UPDATE workspace_events SET created_by = NULL WHERE created_by = $1", [req.user.userId]);
 
       // 1c. #276 S4: cakajoca (neplacana) narocila se prekliceta, SAMO v tej transakciji. Brez tega bi anonimizacija (user_id -> NULL) pustila odprt Checkout:
       //     kupec bi ga lahko se placal, zakljuci() bi naredil vstopnice brez imetnika, brez potrdila, vracila bi ne bilo (denar bi sel klubu). Preklic sprozi
@@ -5286,7 +5288,10 @@ app.use("/agent/api", agentApi.router);
 // Obvestila ekipe (082, I76): zvoncek + Web Push. WEB_PUSH_SKRIVNOST (en nakljucen niz) ni nastavljena -> push izklopljen, zvoncek dela. WEB_PUSH_TEST_IZVOR samo za teste (http://127.0.0.1:vrata).
 const workspaceObvestila = require("./workspace_obvestila").ustvari({ pool,
   push: require("./push_web").ustvariWebPush({ skrivnost: process.env.WEB_PUSH_SKRIVNOST, testniIzvor: process.env.WEB_PUSH_TEST_IZVOR }) });
-const workspace = require("./workspace").ustvari({ pool, requireAuth, obvestila: workspaceObvestila, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000),
+// Samodejni zagon Clauda ob nalogi za Martina (086, I78; workspace_agent.js). Brez WORKSPACE_AGENT_ZETON izklopljeno. *_TEST_IZVOR in *_ZAMIK_MS samo za teste.
+const workspaceAgent = require("./workspace_agent").ustvari({ pool, zeton: process.env.WORKSPACE_AGENT_ZETON, testniIzvor: process.env.WORKSPACE_AGENT_TEST_IZVOR,
+  zamikMs: okoljeCelo("WORKSPACE_AGENT_ZAMIK_MS", 60 * 1000, 0, 3600 * 1000), alarm: (kljuc, s) => delavci.pozorRedko("workspace_agent:" + kljuc, s) });
+const workspace = require("./workspace").ustvari({ pool, requireAuth, obvestila: workspaceObvestila, agent: workspaceAgent, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000),
   zaklepMs: okoljeCelo("WORKSPACE_ZAKLEP_MS", 3000, 100, 60000) });   // WORKSPACE_ZAKLEP_MS: samo za teste (pocasen CI); privzeto 3 s kot prej
 app.use("/workspace", workspace.router);
 admin.use("/workspace", workspace.adminRouter);
@@ -10147,6 +10152,18 @@ if (WORKSPACE_ROKI_MS > 0) {
     workspaceObvestila.krog().catch((e) => console.error("[workspace-obvestila] opomniki niso uspeli:", (e && (e.code || e.message)) || "napaka")).finally(() => { k.konec(); tece = false; });
   };
   setTimeout(() => { krog(); setInterval(krog, WORKSPACE_ROKI_MS).unref(); }, zamikRokov).unref();
+}
+// Samodejni zagon Clauda (086, I78): vsakih 30 s pogleda vrsto (indeks, praviloma prazna). Brez zetona delavca ni. 0 = izklop.
+const WORKSPACE_AGENT_MS = okoljeCelo("WORKSPACE_AGENT_MS", 30 * 1000, 0, 3600 * 1000);
+if (WORKSPACE_AGENT_MS > 0 && workspaceAgent.vklopljen) {
+  const utrip = delavci.registriraj("workspace_agent", { periodaMs: WORKSPACE_AGENT_MS, zamikMs: WORKSPACE_AGENT_MS });
+  let tece = false;
+  setInterval(() => {
+    if (tece) return;
+    tece = true;
+    const k = utrip.zacetek();
+    workspaceAgent.krog().catch((e) => console.error("[workspace-agent] krog ni uspel:", (e && (e.code || e.message)) || "napaka")).finally(() => { k.konec(); tece = false; });
+  }, WORKSPACE_AGENT_MS).unref();
 }
 if (REZERVACIJE_CISCENJE_MS > 0) {
   // Prvi tek NE takoj po zagonu (glavni pool je takrat najbolj zaseden: prvi nakupi, health check, sken): vsaj 5 min + nakljucnih do 60 s
