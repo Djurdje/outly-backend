@@ -142,8 +142,8 @@ function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, zaklepMs
   async function krog() {
     if (!vklopljen) return 0;
     if (!osebaPreverjena) {   // enkrat na proces: preimenovan racun ali odvzeta vloga bi samodejni zagon tiho izklopila
-      osebaPreverjena = true;
       if (!(await kratko((c) => c.query("SELECT 1 FROM users u WHERE lower(u.username) = $1 AND u.role = 'admin' LIMIT 1", [UPORABNIK]))).rows.length) javi("oseba", `ni uporabnika ${UPORABNIK} z vlogo admin, nobena naloga ne bo sprozila seje`);
+      osebaPreverjena = true;   // sele po uspeli poizvedbi (prvi krog brez baze preverbe ne sme preskociti)
     }
     const { osiroteli, klic, naloge, poskusi, meja } = await prevzemi();
     if (osiroteli.length) javi("neznano", `izid klica ni znan (naloge ${osiroteli.join(", ")}), ne ponavljam`);

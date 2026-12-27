@@ -198,7 +198,9 @@ const naloge = (k) => JSON.parse(k.telo.text.slice(k.telo.text.indexOf("[\n")));
     await pool.query("UPDATE workspace_agent_queue SET attempts = -1, next_attempt_at = NOW() + INTERVAL '9 minutes'"); await agent.krog();
     assert(!(await vrsta(id)).koncana && klici.length === 0, "klic v teku se 10 min ne steje za osirotelega", await vrsta(id));
     await pocisti(); await pool.query("UPDATE users SET role='user' WHERE id=$1", [ID.martin]); const brez = nov(); await brez.krog(); await brez.krog();
-    assert(alarmi.length === 1 && alarmi[0].startsWith("oseba:"), "ni Martina z vlogo admin: en alarm", alarmi); await pool.query("UPDATE users SET role='admin' WHERE id=$1", [ID.martin]);
+    assert(alarmi.length === 1 && alarmi[0].startsWith("oseba:"), "ni Martina z vlogo admin: en alarm", alarmi);
+    alarmi.length = 0; let odpove = 1; const kasneje = nov({ pool: { connect: () => (odpove-- > 0 ? Promise.reject(new Error("baza ne odgovarja")) : pool.connect()) } });
+    await kasneje.krog().catch(() => {}); await kasneje.krog(); assert(alarmi.length === 1 && alarmi[0].startsWith("oseba:"), "prvi krog brez baze: preverba osebe pride v naslednjem", alarmi); await pool.query("UPDATE users SET role='admin' WHERE id=$1", [ID.martin]);
     await pocisti();
 
     console.log("\n# 6. Velikost sporocila");
