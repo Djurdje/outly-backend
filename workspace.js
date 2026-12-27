@@ -6,6 +6,8 @@
  * Uporabniske poti (router `router`, priklop `app.use("/workspace", ...)`; vse za requireAuth):
  *   GET /workspace, GET /workspace/mine, GET /workspace/sections/:id,
  *   obvestila (082, I76): GET /workspace/notifications, POST /workspace/notifications/read, /workspace/push* -> workspace_obvestila.js
+ *   koledar ekipe (085, I77): GET|POST /workspace/calendar, PATCH|DELETE /workspace/calendar/:id -> workspace_koledar.js
+ *   samodejni zagon Clauda ob nalogi za Martina (086, I78): `agent.vVrsto` v transakciji dodelitve -> workspace_agent.js
  *   POST /workspace/sections/:id/tasks, GET|PATCH|DELETE /workspace/tasks/:id, POST /workspace/tasks/:id/posts, DELETE /workspace/posts/:id
  * Admin poti (router `adminRouter`, priklop `admin.use("/workspace", ...)` na routerju admin = requireAuth + requireRole("admin")):
  *   GET|POST /admin/api/workspace/sections, PATCH /sections/:id, PUT /sections/:id/access, DELETE /sections/:id/access/:userId
@@ -21,6 +23,7 @@
 const express = require("express");
 const { preveriUrl } = require("./url_polja");
 const { NEVIDNI } = require("./agent_predlogi");
+const koledar = require("./workspace_koledar");
 
 const STATUSI = ["todo", "doing", "review", "done"];
 const ZA_VODJO = ["review", "done"];   // ob teh statusih obvestilo vodjem razdelka (I76); vrsta obvestila = status
@@ -164,7 +167,7 @@ function nalogaJson(r, dodatno) {
 }
 
 function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapako, cloudName = () => process.env.CLOUDINARY_CLOUD_NAME, pisanjaNaUro = 300,
-  statementMs = 5000, zaklepMs = 3000, obvestila }) {
+  statementMs = 5000, zaklepMs = 3000, obvestila, agent = { vVrsto: async () => {} } }) {
   // Transakcija na glavnem poolu: `statement_timeout` (poizvedba, ki se zatakne, ne drzi povezave) in `lock_timeout` (55P03 -> 503, ne cakanje).
   // Branje je READ ONLY. Med BEGIN in SET je en krog (simple query z vec stavki).
   async function vTransakciji(pisanje, fn) {
@@ -267,6 +270,7 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
        SELECT $1, u, $3, NOW() + ord * INTERVAL '1 microsecond' FROM unnest($2::int[]) WITH ORDINALITY AS x(u, ord)`, [nalogaId, dodani, kdo]);
     await c.query(
       `UPDATE workspace_tasks SET assignee_user_id = (SELECT a.user_id FROM workspace_task_assignees a WHERE a.task_id = $1 ORDER BY a.created_at, a.user_id LIMIT 1) WHERE id = $1`, [nalogaId]);
+    await agent.vVrsto(c, nalogaId, dodani);   // I78: samo, ce je med NOVIMI nosilci Martin; ista transakcija, napaka dodelitve ne podre
     return { dodani, odstranjeni };
   }
   async function dodajSistemskoObjavo(c, nalogaId, uporabnik, meta) {
@@ -283,6 +287,9 @@ function ustvari({ pool, requireAuth, omeji, zapisiAdminDejanje, odgovoriNaNapak
   // Zvoncek in potisna obvestila (I76). Oznacevanje prebranega in prijava naprave imata svoj omejevalnik, da ne porabljata kvote pisanja nalog.
   obvestila.poti(router, { pot, vTransakciji, celoId, neveljavno, nenajdeno,
     omejiObvestila: omeji({ kljuc: "workspace-obvestila", najvec: 600, oknoSekund: 3600, priNapaki: "lokalno", poUporabniku: true }) });
+  // Skupni koledar (I77): svoja datoteka, ista kvota pisanja kot naloge.
+  koledar.poti(router, { pot, vTransakciji, celoId, neveljavno, nenajdeno, besedilo, izbirnoBesedilo, datumDne, omejiPisanje, meje: MEJE,
+    prepovedano: (sporocilo) => new NapakaPoti(403, { error: "forbidden", message: sporocilo }) });
 
   // GET /workspace: razdelki z dostopom (admin: vsi nearhivirani) s stevci GLAVNIH nalog po statusu in »moje odprte« (glavne + podnaloge, dodeljene meni, ki niso done).
   router.get("/", pot("GET /workspace", async (req, res) => {

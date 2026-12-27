@@ -4320,6 +4320,56 @@ ALTER TABLE workspace_notifications DROP CONSTRAINT IF EXISTS workspace_notifica
 ALTER TABLE workspace_notifications ADD CONSTRAINT workspace_notifications_kind_check
     CHECK (kind IN ('assigned', 'comment', 'submission', 'note', 'review', 'done', 'due'));
 
+-- 085_workspace_koledar.sql
+-- DELOVNI PROSTOR: SKUPNI KOLEDAR EKIPE (naloga »Dodaj koledar v delovni prostor«, Martin 27. 12. 2026: »ja oboje naredi«; docs/DECISIONS.md 2026-12-27, ARCHITECTURE I77).
+--   workspace_events  vnosi koledarja: naslov, opis, dan (starts_on), po zelji zadnji dan (ends_on, najvec 90 dni; meja v kodi) in ura (lokalna, Europe/Ljubljana; NULL = cel dan).
+-- Koledar je EN za celo ekipo (brez razdelka): vidi ga vsak z dostopom do vsaj enega razdelka. Roki nalog se NE prepisujejo sem, berejo se iz workspace_tasks.due_date.
+-- SAMO DODAJANJE: nova tabela + 2 indeksa. BREZ TUJEGA KLJUCA NA users (kot 080): created_by je navaden INTEGER, DELETE /me ga v isti transakciji nastavi na NULL.
+-- POT NAZAJ / DEPLOY: stara koda tabele ne pozna; revert kode jo pusti pri miru.
+-- lock_timeout 800 ms kot 068-084 (migrate.js ob izteku ponovi).
+
+SET LOCAL lock_timeout = '800ms';
+
+CREATE TABLE IF NOT EXISTS workspace_events (
+    id          SERIAL      PRIMARY KEY,
+    title       TEXT        NOT NULL CHECK (char_length(title) BETWEEN 1 AND 200),
+    body        TEXT        NOT NULL DEFAULT '' CHECK (char_length(body) <= 5000),
+    starts_on   DATE        NOT NULL,
+    ends_on     DATE,
+    start_time  TIME,
+    created_by  INTEGER,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at  TIMESTAMPTZ,
+    CONSTRAINT workspace_events_konec_chk CHECK (ends_on IS NULL OR ends_on > starts_on)
+);
+CREATE INDEX IF NOT EXISTS workspace_events_dan_idx ON workspace_events (starts_on, id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS workspace_events_created_by_idx ON workspace_events (created_by) WHERE created_by IS NOT NULL;   -- DELETE /me
+
+COMMENT ON TABLE workspace_events IS 'Delovni prostor (085, I77): skupni koledar ekipe; mehko brisanje; created_by brez tujega kljuca. ends_on NULL = en dan, start_time NULL = cel dan (lokalni cas).';
+
+-- 086_workspace_agent.sql
+-- DELOVNI PROSTOR: CLAUDE ZACNE DELATI, KO MARTIN DOBI NALOGO (Martin 27. 12. 2026: »ja oboje naredi«; docs/DECISIONS.md 2026-12-27, ARCHITECTURE I78).
+--   workspace_agent_queue  vrsta za sprozitev: vrstica nastane v ISTI transakciji kot dodelitev, delavec (workspace_agent.js) jo po ~1 min poslje rutini Claude Code.
+-- sent_at NULL = se caka; outcome: sent (sprozeno), skipped (naloga medtem narejena, izbrisana ali odvzeta), failed (po vseh poskusih ali zavrnjen zeton), unknown (izid klica neznan, NE ponavljamo).
+-- SAMO DODAJANJE: nova tabela + 1 indeks. Brez uporabnikov v tabeli (kdo je dodelil, se bere iz workspace_task_assignees.added_by). Tuji kljuc task_id = primarni kljuc (I65).
+-- Brez zetona WORKSPACE_AGENT_ZETON v okolju koda v tabelo NE pise. POT NAZAJ: stara koda tabele ne pozna.
+
+SET LOCAL lock_timeout = '800ms';
+
+CREATE TABLE IF NOT EXISTS workspace_agent_queue (
+    task_id         INTEGER     PRIMARY KEY REFERENCES workspace_tasks(id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    attempts        SMALLINT    NOT NULL DEFAULT 0,
+    sent_at         TIMESTAMPTZ,
+    outcome         TEXT        CHECK (outcome IN ('sent', 'skipped', 'failed', 'unknown')),
+    CONSTRAINT workspace_agent_queue_izid_chk CHECK ((sent_at IS NULL) = (outcome IS NULL))
+);
+CREATE INDEX IF NOT EXISTS workspace_agent_queue_caka_idx ON workspace_agent_queue (next_attempt_at) WHERE sent_at IS NULL;
+
+COMMENT ON TABLE workspace_agent_queue IS 'Delovni prostor (086, I78): naloge, dodeljene Martinu, ki cakajo na zagon rutine Claude Code (workspace_agent.js).';
+
 
 -- =============================================================================
 -- Vpis v evidenco
@@ -4407,7 +4457,9 @@ INSERT INTO schema_migrations (datoteka, odtis) VALUES
     ('081_workspace_podnaloge.sql', 'bd8c760ae005938d'),
     ('082_workspace_obvestila.sql', 'cc73dd829ecd14d9'),
     ('083_workspace_nosilci.sql', '2bd8964a57de4bb6'),
-    ('084_workspace_narejeno.sql', '505a5e19fc8dd0ea')
+    ('084_workspace_narejeno.sql', '505a5e19fc8dd0ea'),
+    ('085_workspace_koledar.sql', 'bb0bbb07e8875f40'),
+    ('086_workspace_agent.sql', '1300ee751c9fd10e')
 ON CONFLICT (datoteka) DO NOTHING;
 
 COMMIT;

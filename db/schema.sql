@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Vir resnice so migracije v db/migracije/ (poganja jih db/migrate.js ob vsakem
 -- deployu). Ta datoteka je izvoz sheme (pg_dump --schema-only) iz baze, na
--- kateri so bile pognane vse migracije 000–084, in sluzi samo za branje:
+-- kateri so bile pognane vse migracije 000–086, in sluzi samo za branje:
 -- da je struktura vidna na enem mestu in da se baze ne da izgubiti.
 --
 -- Osvezi po vsaki novi migraciji:
@@ -15,7 +15,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict VAuRPfmQCei3YkLIaWSVIIEd4xYgdZnu3qCDjFy6tq7zR6xWBVpcVgm7MdQoSga
+\restrict 9dbONI3SR8givZyyslGdcCdvL6t0zSG6ABYggA95E6hdNlpQUjZU4iQEA5C7yT1
 
 -- Dumped from database version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
 -- Dumped by pg_dump version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
@@ -2478,6 +2478,77 @@ COMMENT ON TABLE public.workspace_access IS 'Delovni prostor (080, I75): dostop 
 
 
 --
+-- Name: workspace_agent_queue; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_agent_queue (
+    task_id integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    attempts smallint DEFAULT 0 NOT NULL,
+    sent_at timestamp with time zone,
+    outcome text,
+    CONSTRAINT workspace_agent_queue_izid_chk CHECK (((sent_at IS NULL) = (outcome IS NULL))),
+    CONSTRAINT workspace_agent_queue_outcome_check CHECK ((outcome = ANY (ARRAY['sent'::text, 'skipped'::text, 'failed'::text, 'unknown'::text])))
+);
+
+
+--
+-- Name: TABLE workspace_agent_queue; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_agent_queue IS 'Delovni prostor (086, I78): naloge, dodeljene Martinu, ki cakajo na zagon rutine Claude Code (workspace_agent.js).';
+
+
+--
+-- Name: workspace_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_events (
+    id integer NOT NULL,
+    title text NOT NULL,
+    body text DEFAULT ''::text NOT NULL,
+    starts_on date NOT NULL,
+    ends_on date,
+    start_time time without time zone,
+    created_by integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp with time zone,
+    CONSTRAINT workspace_events_body_check CHECK ((char_length(body) <= 5000)),
+    CONSTRAINT workspace_events_konec_chk CHECK (((ends_on IS NULL) OR (ends_on > starts_on))),
+    CONSTRAINT workspace_events_title_check CHECK (((char_length(title) >= 1) AND (char_length(title) <= 200)))
+);
+
+
+--
+-- Name: TABLE workspace_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_events IS 'Delovni prostor (085, I77): skupni koledar ekipe; mehko brisanje; created_by brez tujega kljuca. ends_on NULL = en dan, start_time NULL = cel dan (lokalni cas).';
+
+
+--
+-- Name: workspace_events_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_events_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_events_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_events_id_seq OWNED BY public.workspace_events.id;
+
+
+--
 -- Name: workspace_notifications; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2920,6 +2991,13 @@ ALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_
 --
 
 ALTER TABLE ONLY public.vracila ALTER COLUMN id SET DEFAULT nextval('public.vracila_id_seq'::regclass);
+
+
+--
+-- Name: workspace_events id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_events ALTER COLUMN id SET DEFAULT nextval('public.workspace_events_id_seq'::regclass);
 
 
 --
@@ -3387,6 +3465,22 @@ ALTER TABLE ONLY public.vracila
 
 ALTER TABLE ONLY public.workspace_access
     ADD CONSTRAINT workspace_access_pkey PRIMARY KEY (section_id, user_id);
+
+
+--
+-- Name: workspace_agent_queue workspace_agent_queue_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_agent_queue
+    ADD CONSTRAINT workspace_agent_queue_pkey PRIMARY KEY (task_id);
+
+
+--
+-- Name: workspace_events workspace_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_events
+    ADD CONSTRAINT workspace_events_pkey PRIMARY KEY (id);
 
 
 --
@@ -4433,6 +4527,27 @@ CREATE INDEX workspace_access_user_idx ON public.workspace_access USING btree (u
 
 
 --
+-- Name: workspace_agent_queue_caka_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_agent_queue_caka_idx ON public.workspace_agent_queue USING btree (next_attempt_at) WHERE (sent_at IS NULL);
+
+
+--
+-- Name: workspace_events_created_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_events_created_by_idx ON public.workspace_events USING btree (created_by) WHERE (created_by IS NOT NULL);
+
+
+--
+-- Name: workspace_events_dan_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_events_dan_idx ON public.workspace_events USING btree (starts_on, id) WHERE (deleted_at IS NULL);
+
+
+--
 -- Name: workspace_notifications_actor_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5257,6 +5372,14 @@ ALTER TABLE ONLY public.workspace_access
 
 
 --
+-- Name: workspace_agent_queue workspace_agent_queue_task_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_agent_queue
+    ADD CONSTRAINT workspace_agent_queue_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.workspace_tasks(id);
+
+
+--
 -- Name: workspace_notifications workspace_notifications_post_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5308,5 +5431,5 @@ ALTER TABLE ONLY public.workspace_tasks
 -- PostgreSQL database dump complete
 --
 
-\unrestrict VAuRPfmQCei3YkLIaWSVIIEd4xYgdZnu3qCDjFy6tq7zR6xWBVpcVgm7MdQoSga
+\unrestrict 9dbONI3SR8givZyyslGdcCdvL6t0zSG6ABYggA95E6hdNlpQUjZU4iQEA5C7yT1
 
