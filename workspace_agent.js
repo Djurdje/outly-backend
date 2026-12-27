@@ -9,7 +9,8 @@
  * Kdo je »Martin«: uporabnisko ime UPORABNIK IN vloga admin (samo ime bi po preimenovanju lahko prevzel drug racun). Brez zetona (WORKSPACE_AGENT_ZETON) je vse izklopljeno, tabela prazna.
  *
  * Klic NI idempotenten (vsak uspesen klic = nova seja, ki porablja Martinovo kvoto): ponovimo samo, ko je gotovo, da seja NI nastala (429, 503, povezava ni bila vzpostavljena).
- * Neznan izid (rok, prekinjena povezava, 500) = `unknown`, brez ponovitve, z alarmom. Najvec NAJVEC_SEJ_NA_DAN sej v 24 h; ostalo pocaka.
+ * Neznan izid (rok, prekinjena povezava, 500) = `unknown`, brez ponovitve, z alarmom. Najvec NAJVEC_SEJ_NA_DAN sej v 24 h (workspace_agent_calls, neodvisno od vrste); ostalo pocaka.
+ * Vsak neuspeh je v dnevniku (ID nalog, izid), alarm (POZOR, Sentry) pa najvec enkrat na 10 min na VRSTO tezave (delavci.pozorRedko).
  * V dnevnik nikoli ne gre zeton, besedilo naloge ali telo odgovora.
  */
 const UPORABNIK = "martin";
@@ -25,11 +26,13 @@ const odrezi = (s, n) => { const z = [...String(s || "")]; return z.length > n ?
 // Povezava ni bila vzpostavljena, zahteva torej ni odsla.
 const NI_ODSLO = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 
-function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, log = console, alarm = (s) => log.error("[alarm] POZOR: " + s) }) {
+function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, zaklepMs = 1000, log = console, alarm = (kljuc, s) => log.error("[alarm] POZOR: " + s) }) {
   const z = String(zeton || "").trim();
   const vklopljen = ZETON_VZOREC.test(z);
   if (z && !vklopljen) log.error("[workspace-agent] zeton nima prave oblike; samodejni zagon je izklopljen");
   const url = testniIzvor && /^http:\/\/127\.0\.0\.1:\d+$/.test(testniIzvor) ? testniIzvor + "/fire" : URL_RUTINE;
+
+  const javi = (kljuc, s) => { log.error("[workspace-agent] " + s); alarm(kljuc, "samodejni zagon Clauda: " + s); };   // dnevnik vedno, alarm redko
 
   // Klice workspace.js v transakciji dodelitve (vrstica naloge je zaklenjena). `dodani` = ID-ji NOVO dodanih nosilcev. Ponovna dodelitev iste naloge jo spet postavi v vrsto.
   async function vVrsto(c, nalogaId, dodani) {
@@ -41,7 +44,7 @@ function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, log = co
        ON CONFLICT (task_id) DO UPDATE SET created_at = NOW(), next_attempt_at = EXCLUDED.next_attempt_at, attempts = 0, sent_at = NULL, outcome = NULL`, [nalogaId, dodani, UPORABNIK, zamikMs]);
     } catch (e) {   // samodejni zagon nikoli ne podre dodelitve naloge
       await c.query("ROLLBACK TO SAVEPOINT workspace_agent");
-      alarm(`samodejni zagon Clauda: naloga ${nalogaId} ni v vrsti (${(e && e.code) || "napaka"})`);
+      javi("vrsta", `naloga ${nalogaId} ni v vrsti (${(e && e.code) || "napaka"})`);
     }
   }
 
@@ -49,7 +52,7 @@ function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, log = co
     const c = await pool.connect();
     let pokvarjena = false;
     try {
-      await c.query("BEGIN; SET LOCAL statement_timeout = 5000; SET LOCAL lock_timeout = 1000");
+      await c.query(`BEGIN; SET LOCAL statement_timeout = ${Math.max(5000, Number(zaklepMs) * 2)}; SET LOCAL lock_timeout = ${Number(zaklepMs)}`);
       const r = await fn(c);
       await c.query("COMMIT");
       return r;
@@ -65,8 +68,7 @@ function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, log = co
       await c.query("SELECT pg_advisory_xact_lock(hashtext('workspace_agent'))");   // dve instanci ob deployu: ena naenkrat (dnevna meja in prevzem)
       // Klic, med katerim je proces ugasnil: seja je morda nastala, zato NE ponovimo.
       const osiroteli = (await c.query("UPDATE workspace_agent_queue SET sent_at = NOW(), outcome = 'unknown' WHERE sent_at IS NULL AND attempts < 0 AND next_attempt_at <= NOW() RETURNING task_id")).rows.map((x) => x.task_id);
-      const sej = (await c.query("SELECT COUNT(DISTINCT sent_at)::int AS n FROM workspace_agent_queue WHERE outcome IN ('sent', 'unknown') AND sent_at > NOW() - INTERVAL '24 hours'")).rows[0].n;
-      if (sej >= NAJVEC_SEJ_NA_DAN) return { osiroteli, naloge: [], poskusi: new Map() };
+      const prazno = { osiroteli, naloge: [], poskusi: new Map() };
       const v = (await c.query(
         `SELECT q.task_id, q.attempts,
                 (t.deleted_at IS NULL AND t.status <> 'done' AND s.archived_at IS NULL AND EXISTS (
@@ -75,10 +77,15 @@ function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, log = co
           WHERE q.sent_at IS NULL AND q.attempts >= 0 AND q.next_attempt_at <= NOW() ORDER BY q.created_at, q.task_id LIMIT ${NAJVEC_NALOG} FOR UPDATE OF q SKIP LOCKED`, [UPORABNIK])).rows;
       const odpadle = v.filter((x) => !x.velja).map((x) => x.task_id), ids = v.filter((x) => x.velja).map((x) => x.task_id);
       if (odpadle.length) await c.query("UPDATE workspace_agent_queue SET sent_at = NOW(), outcome = 'skipped' WHERE task_id = ANY($1::int[])", [odpadle]);
-      if (!ids.length) return { osiroteli, naloge: [], poskusi: new Map() };
+      if (!ids.length) return prazno;
+      // Klic v teku (outcome NULL) steje: druga instanca med njim ne sme preseci meje.
+      const sej = (await c.query("SELECT COUNT(*)::int AS n FROM workspace_agent_calls WHERE called_at > NOW() - INTERVAL '24 hours' AND outcome IS DISTINCT FROM 'none'")).rows[0].n;
+      if (sej >= NAJVEC_SEJ_NA_DAN) return { ...prazno, meja: ids };
+      await c.query("DELETE FROM workspace_agent_calls WHERE called_at < NOW() - INTERVAL '30 days'");
+      const klic = (await c.query("INSERT INTO workspace_agent_calls DEFAULT VALUES RETURNING id")).rows[0].id;
       // attempts < 0 = klic je v teku: -(n + 1), n = dosedanji poskusi.
       await c.query("UPDATE workspace_agent_queue SET attempts = -(attempts + 1), next_attempt_at = NOW() + INTERVAL '10 minutes' WHERE task_id = ANY($1::int[])", [ids]);
-      return { osiroteli, naloge: await preberi(c, ids), poskusi: new Map(v.map((x) => [x.task_id, x.attempts])) };
+      return { osiroteli, klic, naloge: await preberi(c, ids), poskusi: new Map(v.map((x) => [x.task_id, x.attempts])) };
     });
   }
 
@@ -131,26 +138,39 @@ function ustvari({ pool, zeton = "", testniIzvor = "", zamikMs = 60000, log = co
     return { izid: r.status >= 500 ? "unknown" : "zavrnjen", opis };
   }
 
+  let mejaJavljena = 0, osebaPreverjena = false;
   async function krog() {
     if (!vklopljen) return 0;
-    const { osiroteli, naloge, poskusi } = await prevzemi();
-    if (osiroteli.length) alarm(`samodejni zagon Clauda: izid klica ni znan (naloge ${osiroteli.join(", ")}), ne ponavljam`);
+    if (!osebaPreverjena) {   // enkrat na proces: preimenovan racun ali odvzeta vloga bi samodejni zagon tiho izklopila
+      osebaPreverjena = true;
+      if (!(await kratko((c) => c.query("SELECT 1 FROM users u WHERE lower(u.username) = $1 AND u.role = 'admin' LIMIT 1", [UPORABNIK]))).rows.length) javi("oseba", `ni uporabnika ${UPORABNIK} z vlogo admin, nobena naloga ne bo sprozila seje`);
+    }
+    const { osiroteli, klic, naloge, poskusi, meja } = await prevzemi();
+    if (osiroteli.length) javi("neznano", `izid klica ni znan (naloge ${osiroteli.join(", ")}), ne ponavljam`);
+    if (meja && Date.now() - mejaJavljena > 24 * 3600 * 1000) { mejaJavljena = Date.now(); javi("meja", `dosezena meja ${NAJVEC_SEJ_NA_DAN} sej v 24 h, naloge ${meja.join(", ")} cakajo`); }
     if (!naloge.length) return 0;
     const ids = naloge.map((n) => n.id);
     const { izid, opis } = await poklici(sporocilo(naloge));
+    const zapisiKlic = (c, o) => c.query("UPDATE workspace_agent_calls SET outcome = $2 WHERE id = $1", [klic, o]);
     if (izid === "ponovi") {
       const koncane = ids.filter((i) => poskusi.get(i) + 1 >= PREMOR_MIN.length), znova = ids.filter((i) => !koncane.includes(i));
       // Samo vrstice, ki so se nase (attempts < 0): ponovna dodelitev med klicem je vrstico postavila na novo.
       await kratko(async (c) => {
+        await zapisiKlic(c, "none");
         for (const i of znova) await c.query("UPDATE workspace_agent_queue SET attempts = -attempts, next_attempt_at = NOW() + $2::int * INTERVAL '1 minute' WHERE task_id = $1 AND attempts < 0", [i, PREMOR_MIN[poskusi.get(i)]]);
         if (koncane.length) await c.query("UPDATE workspace_agent_queue SET attempts = -attempts, sent_at = NOW(), outcome = 'failed' WHERE task_id = ANY($1::int[]) AND attempts < 0", [koncane]);
       });
-      if (koncane.length) alarm(`samodejni zagon Clauda ni uspel po ${PREMOR_MIN.length} poskusih (${opis}, naloge ${koncane.join(", ")})`);
+      if (znova.length) log.log(`[workspace-agent] ${opis}: naloge ${znova.join(", ")} poskusim pozneje`);
+      if (koncane.length) javi("neuspeh", `ni uspel po ${PREMOR_MIN.length} poskusih (${opis}, naloge ${koncane.join(", ")})`);
       return 0;
     }
-    await kratko((c) => c.query("UPDATE workspace_agent_queue SET attempts = -attempts, sent_at = NOW(), outcome = $2 WHERE task_id = ANY($1::int[]) AND attempts < 0", [ids, izid === "zavrnjen" ? "failed" : izid]));
+    await kratko(async (c) => {
+      await zapisiKlic(c, izid === "zavrnjen" ? "none" : izid);
+      await c.query("UPDATE workspace_agent_queue SET attempts = -attempts, sent_at = NOW(), outcome = $2 WHERE task_id = ANY($1::int[]) AND attempts < 0", [ids, izid === "zavrnjen" ? "failed" : izid]);
+    });
     if (izid === "sent") log.log(`[workspace-agent] Claude je dobil naloge ${ids.join(", ")}`);
-    else alarm(`samodejni zagon Clauda: ${izid === "zavrnjen" ? "zavrnjen (preveri zeton in rutino)" : "izid ni znan, ne ponavljam"} (${opis}, naloge ${ids.join(", ")})`);
+    else if (izid === "zavrnjen") javi("zavrnjen", `zavrnjen (${opis}, naloge ${ids.join(", ")}): preveri zeton in rutino, nato naloge znova dodeli`);
+    else javi("neznano", `izid ni znan (${opis}, naloge ${ids.join(", ")}), ne ponavljam`);
     return izid === "sent" ? ids.length : 0;
   }
 

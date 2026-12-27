@@ -150,6 +150,8 @@ function ustvari({ pool, push, log = console }) {
          SELECT a.task_id, a.user_id FROM workspace_task_assignees a WHERE a.added_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = a.added_by)
           ORDER BY a.task_id, a.user_id FOR UPDATE OF a SKIP LOCKED)
        UPDATE workspace_task_assignees a SET added_by = NULL FROM osirotele o WHERE a.task_id = o.task_id AND a.user_id = o.user_id`));
+    // Koledar (085, I77): admin nima vrstice dostopa, ki bi jo zaklenil, zato lahko vnos hkrati z izbrisom njegovega racuna obdrzi ID.
+    await kratko((c) => c.query("UPDATE workspace_events e SET created_by = NULL WHERE e.created_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = e.created_by)"));
     await kratko((c) => c.query("UPDATE workspace_notifications n SET actor_user_id = NULL WHERE n.actor_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = n.actor_user_id)"));
     return novih;
   }

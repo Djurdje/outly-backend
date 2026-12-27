@@ -4352,7 +4352,9 @@ COMMENT ON TABLE workspace_events IS 'Delovni prostor (085, I77): skupni koledar
 -- DELOVNI PROSTOR: CLAUDE ZACNE DELATI, KO MARTIN DOBI NALOGO (Martin 27. 12. 2026: »ja oboje naredi«; docs/DECISIONS.md 2026-12-27, ARCHITECTURE I78).
 --   workspace_agent_queue  vrsta za sprozitev: vrstica nastane v ISTI transakciji kot dodelitev, delavec (workspace_agent.js) jo po ~1 min poslje rutini Claude Code.
 -- sent_at NULL = se caka; outcome: sent (sprozeno), skipped (naloga medtem narejena, izbrisana ali odvzeta), failed (po vseh poskusih ali zavrnjen zeton), unknown (izid klica neznan, NE ponavljamo).
--- SAMO DODAJANJE: nova tabela + 1 indeks. Brez uporabnikov v tabeli (kdo je dodelil, se bere iz workspace_task_assignees.added_by). Tuji kljuc task_id = primarni kljuc (I65).
+-- SAMO DODAJANJE: novi tabeli + 2 indeksa. Brez uporabnikov v tabeli (kdo je dodelil, se bere iz workspace_task_assignees.added_by). Tuji kljuc task_id = primarni kljuc (I65).
+--   workspace_agent_calls  klici rutine za dnevno mejo sej, LOCENO od vrste: ponovna dodelitev iste naloge vrstico v vrsti ponastavi, klic pa ostane zapisan (pregled PR #473, S1).
+--     Vrstica nastane PRED klicem; outcome NULL = v teku; sent/unknown/NULL stejejo v mejo, none (seja gotovo ni nastala) ne. Delavec brise starejse od 30 dni.
 -- Brez zetona WORKSPACE_AGENT_ZETON v okolju koda v tabelo NE pise. POT NAZAJ: stara koda tabele ne pozna.
 
 SET LOCAL lock_timeout = '800ms';
@@ -4368,6 +4370,14 @@ CREATE TABLE IF NOT EXISTS workspace_agent_queue (
 );
 CREATE INDEX IF NOT EXISTS workspace_agent_queue_caka_idx ON workspace_agent_queue (next_attempt_at) WHERE sent_at IS NULL;
 
+CREATE TABLE IF NOT EXISTS workspace_agent_calls (
+    id        SERIAL      PRIMARY KEY,
+    called_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    outcome   TEXT        CHECK (outcome IN ('sent', 'unknown', 'none'))
+);
+CREATE INDEX IF NOT EXISTS workspace_agent_calls_cas_idx ON workspace_agent_calls (called_at);
+
+COMMENT ON TABLE workspace_agent_calls IS 'Delovni prostor (086, I78): klici rutine Claude Code za dnevno mejo sej.';
 COMMENT ON TABLE workspace_agent_queue IS 'Delovni prostor (086, I78): naloge, dodeljene Martinu, ki cakajo na zagon rutine Claude Code (workspace_agent.js).';
 
 
@@ -4459,7 +4469,7 @@ INSERT INTO schema_migrations (datoteka, odtis) VALUES
     ('083_workspace_nosilci.sql', '2bd8964a57de4bb6'),
     ('084_workspace_narejeno.sql', '505a5e19fc8dd0ea'),
     ('085_workspace_koledar.sql', 'bb0bbb07e8875f40'),
-    ('086_workspace_agent.sql', '1300ee751c9fd10e')
+    ('086_workspace_agent.sql', 'fc99beeb634c822b')
 ON CONFLICT (datoteka) DO NOTHING;
 
 COMMIT;

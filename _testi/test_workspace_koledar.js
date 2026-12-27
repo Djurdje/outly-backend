@@ -46,10 +46,10 @@ async function pocakaj(fn, ms = 5000) { const do_ = Date.now() + ms; for (;;) { 
 
 (async () => {
   const pool = new Pool({ connectionString: DB });
-  await pool.query("TRUNCATE omejitve, admin_dejanja, workspace_events, workspace_agent_queue, workspace_notifications, workspace_push_subscriptions, workspace_posts, workspace_tasks, workspace_access, workspace_sections, club_invites, club_members, event_favorites, tickets, orders, events, clubs, users RESTART IDENTITY CASCADE");
+  await pool.query("TRUNCATE omejitve, admin_dejanja, workspace_events, workspace_agent_queue, workspace_agent_calls, workspace_notifications, workspace_push_subscriptions, workspace_posts, workspace_tasks, workspace_access, workspace_sections, club_invites, club_members, event_favorites, tickets, orders, events, clubs, users RESTART IDENTITY CASCADE");
   await new Promise((r) => jwksServer.listen(JWKS_PORT, r));
   const srv = spawn("node", ["index.js"], { cwd: KOREN, env: { ...process.env, PORT: String(PORT), SUPABASE_URL: `http://127.0.0.1:${JWKS_PORT}`, RESEND_API_KEY: "", QR_SECRET: "test",
-    WORKSPACE_PISANJE_NA_URO: "5000", WORKSPACE_ROKI_MS: "0", WORKSPACE_AGENT_ZETON: "" }, stdio: ["ignore", "pipe", "pipe"] });
+    WORKSPACE_PISANJE_NA_URO: "5000", WORKSPACE_ROKI_MS: "0", WORKSPACE_ZAKLEP_MS: "30000", BRISANJE_ZAKLEP_MS: "30000", WORKSPACE_AGENT_ZETON: "" }, stdio: ["ignore", "pipe", "pipe"] });
   let log = ""; srv.stdout.on("data", (d) => log += d); srv.stderr.on("data", (d) => log += d);
   for (let i = 0; i < 80; i++) { try { await fetch(BASE + "/"); break; } catch { await spi(100); } }
   try {
@@ -153,6 +153,21 @@ async function pocakaj(fn, ms = 5000) { const do_ = Date.now() + ms; for (;;) { 
     r = await api("DELETE", "/me", T.brisan, { password: "geslo" }); assert(r.status === 200 || r.status === 204, "DELETE /me uspe", r);
     assert((await pool.query("SELECT created_by FROM workspace_events WHERE id=$1", [E7])).rows[0].created_by === null, "created_by je NULL");
     r = await obd("ana", "2027-01-25", "2027-01-25"); assert(r.body.events.length === 1 && r.body.events[0].created_by.user_id === null && r.body.events[0].created_by.username === "" && r.body.events[0].can_edit === false, "vnos ostane, brez avtorja, clan ga ne ureja", r.body);
+    {   // Hkratni vnos in izbris racuna (zaklep dostopa): vnos drzi zaklep vrstice dostopa, DELETE /me pocaka in nato pocisti avtorja.
+      await dostop(IT, "tujec", "member");
+      const st = await pool.connect(); await st.query("BEGIN; LOCK TABLE workspace_events IN SHARE MODE");   // INSERT vnosa se ustavi PO zaklepu dostopa
+      const caka = (n) => pocakaj(async () => (await st.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0].n >= n, 15000);
+      const vnos = dodaj("tujec", { title: "Hkrati", starts_on: "2027-01-26" }); const a1 = await caka(1);
+      const izbris = api("DELETE", "/me", T.tujec, { password: "geslo" }); const a2 = await caka(2);
+      await st.query("COMMIT"); st.release();
+      const [v, i] = [await vnos, await izbris];
+      assert(a1 && a2 && v.status === 201 && (i.status === 200 || i.status === 204), "hkraten vnos in izbris racuna: oba uspeta", [v.status, i]);
+      assert((await pool.query("SELECT created_by FROM workspace_events WHERE id=$1", [v.body.event.id])).rows[0].created_by === null, "tudi takrat avtor ne ostane");
+    }
+    await pool.query("INSERT INTO workspace_events (title, starts_on, created_by) VALUES ('Viseci', '2027-01-27', 99999)");
+    await require("../workspace_obvestila").ustvari({ pool, push: { javniKljuc: null } }).krog();
+    assert((await pool.query("SELECT count(*)::int AS n FROM workspace_events WHERE created_by = 99999")).rows[0].n === 0, "delavec pobrise ID izbrisanega avtorja");
+    assert((await pool.query("SELECT count(*)::int AS n FROM workspace_events WHERE created_by = $1", [ID.bor])).rows[0].n > 0, "obstojeci avtorji ostanejo");
     await api("DELETE", A + `/sections/${IT}/access/${ID.ana}`, T.admin);
     r = await obd("ana", "2027-01-01", "2027-01-31"); assert(r.status === 404, "po odvzemu dostopa: 404", r);
     r = await api("PATCH", `${K}/${E1}`, T.ana, { title: "x" }); assert(r.status === 404, "tudi avtor brez dostopa: 404", r);

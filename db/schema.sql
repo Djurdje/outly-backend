@@ -15,7 +15,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 9dbONI3SR8givZyyslGdcCdvL6t0zSG6ABYggA95E6hdNlpQUjZU4iQEA5C7yT1
+\restrict vBPYJ0tmPGP2X3wJ547ezLWK4rXMondPX8MlTU8EFVhSNCMIVNLTGVPwOvWfz4e
 
 -- Dumped from database version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
 -- Dumped by pg_dump version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
@@ -2478,6 +2478,45 @@ COMMENT ON TABLE public.workspace_access IS 'Delovni prostor (080, I75): dostop 
 
 
 --
+-- Name: workspace_agent_calls; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_agent_calls (
+    id integer NOT NULL,
+    called_at timestamp with time zone DEFAULT now() NOT NULL,
+    outcome text,
+    CONSTRAINT workspace_agent_calls_outcome_check CHECK ((outcome = ANY (ARRAY['sent'::text, 'unknown'::text, 'none'::text])))
+);
+
+
+--
+-- Name: TABLE workspace_agent_calls; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.workspace_agent_calls IS 'Delovni prostor (086, I78): klici rutine Claude Code za dnevno mejo sej.';
+
+
+--
+-- Name: workspace_agent_calls_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.workspace_agent_calls_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: workspace_agent_calls_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.workspace_agent_calls_id_seq OWNED BY public.workspace_agent_calls.id;
+
+
+--
 -- Name: workspace_agent_queue; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2994,6 +3033,13 @@ ALTER TABLE ONLY public.vracila ALTER COLUMN id SET DEFAULT nextval('public.vrac
 
 
 --
+-- Name: workspace_agent_calls id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_agent_calls ALTER COLUMN id SET DEFAULT nextval('public.workspace_agent_calls_id_seq'::regclass);
+
+
+--
 -- Name: workspace_events id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -3465,6 +3511,14 @@ ALTER TABLE ONLY public.vracila
 
 ALTER TABLE ONLY public.workspace_access
     ADD CONSTRAINT workspace_access_pkey PRIMARY KEY (section_id, user_id);
+
+
+--
+-- Name: workspace_agent_calls workspace_agent_calls_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_agent_calls
+    ADD CONSTRAINT workspace_agent_calls_pkey PRIMARY KEY (id);
 
 
 --
@@ -4527,6 +4581,13 @@ CREATE INDEX workspace_access_user_idx ON public.workspace_access USING btree (u
 
 
 --
+-- Name: workspace_agent_calls_cas_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_agent_calls_cas_idx ON public.workspace_agent_calls USING btree (called_at);
+
+
+--
 -- Name: workspace_agent_queue_caka_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5431,5 +5492,5 @@ ALTER TABLE ONLY public.workspace_tasks
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 9dbONI3SR8givZyyslGdcCdvL6t0zSG6ABYggA95E6hdNlpQUjZU4iQEA5C7yT1
+\unrestrict vBPYJ0tmPGP2X3wJ547ezLWK4rXMondPX8MlTU8EFVhSNCMIVNLTGVPwOvWfz4e
 

@@ -60,7 +60,7 @@ const naloge = (k) => JSON.parse(k.telo.text.slice(k.telo.text.indexOf("[\n")));
 
 (async () => {
   const pool = new Pool({ connectionString: DB });
-  await pool.query("TRUNCATE omejitve, admin_dejanja, workspace_events, workspace_agent_queue, workspace_notifications, workspace_push_subscriptions, workspace_posts, workspace_tasks, workspace_access, workspace_sections, club_invites, club_members, event_favorites, tickets, orders, events, clubs, users RESTART IDENTITY CASCADE");
+  await pool.query("TRUNCATE omejitve, admin_dejanja, workspace_events, workspace_agent_queue, workspace_agent_calls, workspace_notifications, workspace_push_subscriptions, workspace_posts, workspace_tasks, workspace_access, workspace_sections, club_invites, club_members, event_favorites, tickets, orders, events, clubs, users RESTART IDENTITY CASCADE");
   await new Promise((r) => jwksServer.listen(JWKS_PORT, r)); await new Promise((r) => rutina.listen(RUTINA_PORT, r));
   let srv, log = "";
   async function zazeni(okolje) {
@@ -73,10 +73,10 @@ const naloge = (k) => JSON.parse(k.telo.text.slice(k.telo.text.indexOf("[\n")));
   // Delavec tece v testu (deterministicno), backend samo polni vrsto (WORKSPACE_AGENT_MS=0).
   const alarmi = [], dnevnik = [];
   const belezi = (...a) => dnevnik.push(a.join(" "));
-  const nov = (o = {}) => ustvari({ pool, zeton: ZETON, testniIzvor: IZVOR, zamikMs: 0, log: { log: belezi, error: belezi }, alarm: (s) => alarmi.push(s), ...o });
+  const nov = (o = {}) => ustvari({ pool, zeton: ZETON, testniIzvor: IZVOR, zamikMs: 0, log: { log: belezi, error: belezi }, alarm: (k, s) => alarmi.push(k + ": " + s), ...o });
   const vrsta = async (id) => (await pool.query("SELECT attempts, outcome, sent_at IS NOT NULL AS koncana, next_attempt_at > NOW() + INTERVAL '30 seconds' AS odlozena FROM workspace_agent_queue WHERE task_id=$1", [id])).rows[0];
   const zapadi = () => pool.query("UPDATE workspace_agent_queue SET next_attempt_at = NOW() - INTERVAL '1 second' WHERE sent_at IS NULL");
-  const pocisti = async () => { await pool.query("DELETE FROM workspace_agent_queue"); klici.length = 0; alarmi.length = 0; odgovor = { status: 200 }; };
+  const pocisti = async () => { await pool.query("DELETE FROM workspace_agent_queue"); await pool.query("DELETE FROM workspace_agent_calls"); klici.length = 0; alarmi.length = 0; dnevnik.length = 0; odgovor = { status: 200 }; };
   try {
     await zazeni({ WORKSPACE_AGENT_ZETON: ZETON, WORKSPACE_AGENT_MS: "0" });
     const T = {}, ID = {};
@@ -152,20 +152,53 @@ const naloge = (k) => JSON.parse(k.telo.text.slice(k.telo.text.indexOf("[\n")));
     await pocisti();
 
     console.log("\n# 5. Dve instanci, ponovna dodelitev med klicem, dnevna meja");
-    for (let i = 0; i < 3; i++) await nova("luka", { assignee_user_ids: [ID.martin] });
-    odgovor = { status: 200, zamik: 200 };
-    const s = await Promise.all([nov().krog(), nov().krog(), nov().krog()]);
-    assert(s.reduce((a, b) => a + b, 0) === 3 && klici.length === 1, "tri instance hkrati: vsaka naloga enkrat, en klic", [s, klici.length]);
+    // Advisory zaklep drzi stranska povezava, dokler vse tri instance ne cakajo: prekrivanje je vsiljeno, ne nakljucno.
+    let dvojnih = 0, slabih = 0;
+    for (let i = 0; i < 5; i++) {
+      await pocisti(); odgovor = { status: 200, zamik: 50 };
+      for (let j = 0; j < 3; j++) await nova("luka", { assignee_user_ids: [ID.martin] });
+      const instance = [1, 2, 3].map(() => nov({ zaklepMs: 30000 }));
+      const st = await pool.connect(); await st.query("BEGIN; LOCK TABLE workspace_agent_queue IN SHARE MODE");
+      const teko = instance.map((x) => x.krog());
+      await pocakaj(async () => (await st.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0].n >= 3, 15000);
+      await st.query("COMMIT"); st.release();
+      const s = await Promise.all(teko); if (klici.length !== 1) dvojnih++; if (s.reduce((a, b) => a + b, 0) !== 3) slabih++;
+    }
+    assert(dvojnih === 0 && slabih === 0, "tri instance hkrati (5 krogov, vsiljeno prekrivanje): vsaka naloga enkrat, en klic", [dvojnih, slabih]);
     await pocisti(); id = await nova("luka", { assignee_user_ids: [ID.martin] }); odgovor = { status: 200, zamik: 400 };
     const tece = agent.krog(); await pocakaj(() => klici.length === 1);
     await patch("luka", id, { assignee_user_ids: [] }); await patch("luka", id, { assignee_user_ids: [ID.martin] }); await tece;
     assert(!(await vrsta(id)).koncana && (await vrsta(id)).attempts === 0, "ponovna dodelitev med klicem ostane v vrsti", await vrsta(id));
     await pocisti();
-    for (let i = 0; i < NAJVEC_SEJ_NA_DAN; i++) { await nova("luka", { assignee_user_ids: [ID.martin] }); await agent.krog(); }
     id = await nova("luka", { assignee_user_ids: [ID.martin] }); await agent.krog();
-    assert(klici.length === NAJVEC_SEJ_NA_DAN && !(await vrsta(id)).koncana, "po dnevni meji pocaka", klici.length);
-    await pool.query("UPDATE workspace_agent_queue SET sent_at = sent_at - INTERVAL '25 hours' WHERE sent_at IS NOT NULL"); await agent.krog();
+    for (let i = 0; i < NAJVEC_SEJ_NA_DAN + 5; i++) { await patch("ana", id, { assignee_user_ids: [] }); await patch("ana", id, { assignee_user_ids: [ID.martin] }); await agent.krog(); }
+    assert(klici.length === NAJVEC_SEJ_NA_DAN && !(await vrsta(id)).koncana, "ista naloga znova in znova: meja drzi", klici.length);
+    assert(alarmi.filter((x) => x.startsWith("meja:")).length === 1, "dosezena meja: natanko en alarm", alarmi);
+    await pool.query("UPDATE workspace_agent_calls SET called_at = called_at - INTERVAL '25 hours'"); await agent.krog();
     assert(klici.length === NAJVEC_SEJ_NA_DAN + 1 && (await vrsta(id)).outcome === "sent", "naslednji dan gre naprej", klici.length);
+    for (const [ime, o, steje] of [["neznan izid (500)", { status: 500 }, true], ["zavrnjen (401)", { status: 401 }, false], ["429", { status: 429 }, false]]) {
+      await pocisti(); await pool.query("INSERT INTO workspace_agent_calls (outcome) SELECT 'sent' FROM generate_series(1, $1::int)", [NAJVEC_SEJ_NA_DAN - 1]);
+      await nova("luka", { assignee_user_ids: [ID.martin] }); odgovor = o; await agent.krog(); odgovor = { status: 200 };
+      id = await nova("luka", { assignee_user_ids: [ID.martin] }); await agent.krog();
+      assert((klici.length === 1) === steje, `${ime}: ${steje ? "steje" : "ne steje"} v dnevno mejo`, klici.length);
+    }
+    await pocisti(); await pool.query("INSERT INTO workspace_agent_calls (outcome) SELECT 'sent' FROM generate_series(1, $1::int)", [NAJVEC_SEJ_NA_DAN - 1]);
+    await nova("luka", { assignee_user_ids: [ID.martin] }); odgovor = { status: 200, zamik: 400 }; const deseti = agent.krog(); await pocakaj(() => klici.length === 1);
+    await nova("luka", { assignee_user_ids: [ID.martin] }); await nov().krog(); await deseti; assert(klici.length === 1, "klic v teku steje: druga instanca ne preseze meje", klici.length);
+    await pocisti();
+
+    console.log("\n# 5b. Dnevnik, osiroteli klic, manjkajoc uporabnik");
+    const redko = require("../delavci").ustvari({ log: { error: belezi } });
+    const pravi = nov({ alarm: (k, s) => redko.pozorRedko("workspace_agent:" + k, s) }), vsi = [];
+    for (const st of [401, 401, 500, 500]) { id = await nova("luka", { assignee_user_ids: [ID.martin] }); vsi.push(id); odgovor = { status: st }; await pravi.krog(); }
+    const vrstice = dnevnik.filter((x) => x.startsWith("[workspace-agent]"));
+    assert(vsi.every((i) => vrstice.some((x) => x.includes(`naloge ${i}`))), "vsak neuspeh je v dnevniku z ID naloge", dnevnik);
+    assert(dnevnik.filter((x) => x.includes("POZOR")).length === 2, "alarm enkrat na vrsto tezave (zavrnjen, neznano)", dnevnik);
+    await pocisti(); id = await nova("luka", { assignee_user_ids: [ID.martin] });
+    await pool.query("UPDATE workspace_agent_queue SET attempts = -1, next_attempt_at = NOW() + INTERVAL '9 minutes'"); await agent.krog();
+    assert(!(await vrsta(id)).koncana && klici.length === 0, "klic v teku se 10 min ne steje za osirotelega", await vrsta(id));
+    await pocisti(); await pool.query("UPDATE users SET role='user' WHERE id=$1", [ID.martin]); const brez = nov(); await brez.krog(); await brez.krog();
+    assert(alarmi.length === 1 && alarmi[0].startsWith("oseba:"), "ni Martina z vlogo admin: en alarm", alarmi); await pool.query("UPDATE users SET role='admin' WHERE id=$1", [ID.martin]);
     await pocisti();
 
     console.log("\n# 6. Velikost sporocila");

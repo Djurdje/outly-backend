@@ -5290,7 +5290,7 @@ const workspaceObvestila = require("./workspace_obvestila").ustvari({ pool,
   push: require("./push_web").ustvariWebPush({ skrivnost: process.env.WEB_PUSH_SKRIVNOST, testniIzvor: process.env.WEB_PUSH_TEST_IZVOR }) });
 // Samodejni zagon Clauda ob nalogi za Martina (086, I78; workspace_agent.js). Brez WORKSPACE_AGENT_ZETON izklopljeno. *_TEST_IZVOR in *_ZAMIK_MS samo za teste.
 const workspaceAgent = require("./workspace_agent").ustvari({ pool, zeton: process.env.WORKSPACE_AGENT_ZETON, testniIzvor: process.env.WORKSPACE_AGENT_TEST_IZVOR,
-  zamikMs: okoljeCelo("WORKSPACE_AGENT_ZAMIK_MS", 60 * 1000, 0, 3600 * 1000), alarm: (s) => delavci.pozorRedko("workspace_agent", s) });
+  zamikMs: okoljeCelo("WORKSPACE_AGENT_ZAMIK_MS", 60 * 1000, 0, 3600 * 1000), alarm: (kljuc, s) => delavci.pozorRedko("workspace_agent:" + kljuc, s) });
 const workspace = require("./workspace").ustvari({ pool, requireAuth, obvestila: workspaceObvestila, agent: workspaceAgent, omeji, zapisiAdminDejanje, odgovoriNaNapako, pisanjaNaUro: okoljeCelo("WORKSPACE_PISANJE_NA_URO", 300, 1, 100000),
   zaklepMs: okoljeCelo("WORKSPACE_ZAKLEP_MS", 3000, 100, 60000) });   // WORKSPACE_ZAKLEP_MS: samo za teste (pocasen CI); privzeto 3 s kot prej
 app.use("/workspace", workspace.router);
