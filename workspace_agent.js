@@ -14,7 +14,7 @@
  * V dnevnik nikoli ne gre zeton, besedilo naloge ali telo odgovora.
  */
 const UPORABNIK = "martin";
-const URL_RUTINE = "https://api.anthropic.com/v1/claude_code/routines/trig_01GRUytbwjSVzkw5ijydpe7D/fire";   // »Outly – naloga za Martina«; brez zetona je naslov neuporaben
+const URL_RUTINE = "https://api.anthropic.com/v1/claude_code/routines/trig_015sPkjG3Yt2A6xMXqoTWcfP/fire";   // »Outly – naloga za Martina 2«; brez zetona je naslov neuporaben
 const ZETON_VZOREC = /^[\x21-\x7e]{20,500}$/;
 const NAJVEC_NALOG = 10, NAJVEC_OBJAV = 20, NAJVEC_SEJ_NA_DAN = 10;
 const NAJVEC_ZNAKOV = 60000;          // meja API-ja je 65.536
