@@ -28,7 +28,9 @@ in scenarijem (vhod → napačen izid) ter oznako »blokira / ne blokira«:
 5. Pravilnost: pg BIGINT kot niz, JSONB vs ARRAY, Resend vrne `{error}`, transakcije pri več zapisih, sočasnost (pool, držanje odjemalca);
    nova poizvedba na poti skena/nakupa/webhooka ima `EXPLAIN` v PR.
 6. Testi: obstaja test za novo vedenje, pokriva napačne vhode in vloge (user/business/doorman/admin/brez žetona); popravek hrošča ima
-   test, ki na stari kodi pade.
+   test, ki na stari kodi pade. Pri zaklepih, mejah in pogojih za denar ali dostop varovalo v začasni kopiji (ne v avtorjevem worktreeju) **sam odstrani** in poženi test:
+   če ostane zelen, je to SREDNJE (27. 12., #473: test »tri instance hkrati« je bil zelen tudi brez zaklepov). Test, ki utrjuje avtorjevo
+   poenostavitev namesto naloge, je najdba (25. 12., #470).
 7. Skladnost z `docs/DECISIONS.md` in invariantami v `docs/ARCHITECTURE.md` — sprememba ne odpira zaprtih odločitev.
 8. Ali commit dela to, kar piše, in ali diff ne vsebuje sprememb izven naloge.
 

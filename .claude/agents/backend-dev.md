@@ -27,6 +27,10 @@ Delovni postopek za vsako nalogo:
 5. Test: nova ali razširjena skripta v `_testi/` po vzorcu `test_vabila.js` (lastni port, lokalni JWKS, TRUNCATE na začetku), dodana v `npm test`.
    Lokalno poženi `npm run migrate` na prazni bazi in **nove ter spremenjene teste**; cel `npm test` požene CI (`testi`) in mora biti zelen
    (skill `vzporedni-agenti` v outly-hq: cel lokalni zagon je trikrat ustavil delo).
+   **Zelen test še ni dokaz** (#462, #470, #473): (a) varovalo (zaklep, meja, pogoj) začasno odstrani in poženi test - pasti mora; nato vrni in v PR
+   napiši, kaj si odstranil in kateri test je padel; (b) sočasnost **vsili** (stranska povezava drži zaklep, zahteva dokazano čaka, šele nato spusti),
+   ne zanašaj se na `Promise.all`; (c) preveri vsebino (kdo, kdaj, katera vrstica), ne samo števila; (d) test, ki potrjuje tvojo poenostavitev in
+   ne naloge, označi v PR kot predpostavko.
 6. API je samo dodajanje (CLAUDE.md). Če sprememba vpliva na iOS ali spletno stran (nova polja, nova pot), odpri Issue v `outly-app`
    in/ali `outly_webpage` z oznako `agent` in ga navedi v PR.
 7. **Če tečeš kot podagent** (nalogo ti je dal menedžer): pregledovalca ne poganjaj in PR-ja NE mergaj; počakaj zelen CI in v poročilu
