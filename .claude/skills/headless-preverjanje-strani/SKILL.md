@@ -1,6 +1,6 @@
 ---
 name: headless-preverjanje-strani
-description: Headless preverjanje outly.si (landing in spletna aplikacija /app) v oblacni seji (lokalno s stubi; zivo stran samo za branje, ce je izhod) - prednamescen Playwright s Chromiumom, stub samo *.supabase.co in backenda, konzola brez napak, mobilna sirina 393 px, posnetki zaslona.
+description: Headless preverjanje outly.si (domaca stran /, stran aplikacije /about in spletna aplikacija /app) v oblacni seji (lokalno s stubi; zivo stran samo za branje, ce je izhod) - prednamescen Playwright s Chromiumom, stub samo *.supabase.co in backenda, konzola brez napak, mobilna sirina 393 px, posnetki zaslona.
 ---
 
 # Headless preverjanje strani (outly.si)
@@ -26,7 +26,9 @@ Stubati je treba samo **`*.supabase.co`** (REST/RPC/Auth) in backend (`onrender.
    (cd /home/user/outly_webpage && python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
    ```
 3. Kopiraj `preveri_stran.js` iz te mape v `$SCRATCH/pw/`, nato `cd "$SCRATCH/pw" && node preveri_stran.js /about.html '#features'`
-   (pot, selektor za posnetek). **Landing je `/about.html`**; `/index.html` samo preusmeri (na `/app/` ali `/about`). Skript stuba samo `supabase` (-> `[]`) in `onrender` (-> 401; javni `/coming-soon` -> `[]`),
+   (pot, selektor za posnetek). **Stran aplikacije z waitlisto je `/about.html`.**
+   Domaca stran je `/index.html` (sl) in `/en.html` (en): zgrajeni sta iz `stran/vir/`, zanju je lasten test `node stran/vir/test.mjs`
+   (stare povezave, stanja dogodka, CSP; ~1 min). Skript stuba samo `supabase` (-> `[]`) in `onrender` (-> 401; javni `/coming-soon` -> `[]`),
    belezi `console.error` in `pageerror`, meri vodoravni overflow, naredi posnetke za 393x852 in 1280x900.
 4. Posnetke v `shots/` **poglej** (Read), ne samo preberi "OK": centriranje, prelomi, prekrivanja.
 5. V opis PR-ja napisi: kaj je bilo stubano, konzola brez napak, brez overflowa, kateri posnetki pregledani.
