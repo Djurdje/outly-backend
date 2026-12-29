@@ -10,7 +10,7 @@ Resend/Cloudflare/Brevo račun `lukenzi553@gmail.com`, ima Mac), Fedja.
 |---|---|---|---|
 | `Djurdje/outly-backend` (javen) | Express API + admin panel + migracije | `main` | Render auto-deploy, ~60 s; `npm run migrate && npm start` |
 | `Djurdje/outly-app` (zaseben) | iOS aplikacija, SwiftUI, Xcode 16 format (sinhronizirana mapa) | `master` | GitHub Actions `Gradnja iOS` (`macos-26`) → podpisan build → **TestFlight**; PR → samo prevod za simulator |
-| `Djurdje/outly_webpage` (javen) | Spletna stran outly.si: landing, waitlist, profil, Creator, pravni dokumenti | `main` | Cloudflare Pages, projekt `outly-webpage`, brez builda; vsak merge je živ |
+| `Djurdje/outly_webpage` (javen) | outly.si: domača stran (`/`, `/en`), spletna aplikacija (`/app`), stran aplikacije z waitlisto (`/about`), Creator, pravni dokumenti; `ekipa/` = ekipa.outly.si | `main` | Cloudflare Pages, projekt `outly-webpage`, brez builda; vsak merge je živ |
 
 Stara/neaktivna: `slon3studio/outly-ios`, `Djurdje/Outly` — ne uporabljaj.
 
@@ -40,6 +40,7 @@ iPhone (SwiftUI) ──Supabase JWT──▶ Express (Render) ──▶ PostgreS
 
 outly.si (statika, Cloudflare Pages) ──▶ Supabase (Auth + waitlist RPC)
                                      └──▶ Express /me, /creator-applications (isti žeton kot aplikacija)
+domača stran / in /en ───────────────────▶ Express GET /events?clubId=6 (javno, brez prijave)
 ```
 
 ## Check activity (migracija 021, 25. 9. 2026)
