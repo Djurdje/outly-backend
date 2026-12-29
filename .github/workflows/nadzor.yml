@@ -59,6 +59,8 @@ jobs:
           fi
           preveri "outly.si"         "https://outly.si/"                                200 'Outly'
           preveri "outly.si /terms"  "https://outly.si/terms"                           200
+          # koren je od 29. 12. 2026 navadna stran, zato se lupina aplikacije preverja posebej
+          preveri "outly.si /app"    "https://outly.si/app/"                            200 'id="aplikacija"'
           # javni (publishable) kljuc, isti kot v kodi aplikacije in spletne strani
           preveri "supabase auth"    "https://zbewqcxnvrwebxonvebx.supabase.co/auth/v1/health" 200 '' "apikey: sb_publishable_NzgXZhG7RGs0mZMjGYtyig_XfOvepXS"
           TEST="${{ github.event.inputs.test || 'false' }}"
