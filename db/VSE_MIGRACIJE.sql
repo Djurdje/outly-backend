@@ -4126,14 +4126,18 @@ COMMENT ON COLUMN club_follows.samodejno IS 'TRUE = sledenje vstavil sistem (ura
 -- 2. KORAK: VPIS OBSTOJECIH RACUNOV V URADNI PROFIL OUTLY (Martin, 22. 11. 2026: »naredi da vsi profili ki so ustvarjeni folovajo profil outly«; push NE: Martin 23. 11. 2026 »brez pusha«; docs/DECISIONS.md 2026-11-22).
 -- POGOJ ZA MERGE (077 in koda, ki bere club_follows.samodejno, ziva v produkciji; sicer bi stara instanca med deployem poslala push vsem sledilcem, S1 pregleda PR #439)
 -- je IZPOLNJEN: #439 (b4fa3ff) zivi od 30. 11. 2026 07:06 UTC (docs/INCIDENTI.md, 2026-11-30). Ne mergaj med dogodkom ali < 3 h pred njim (GET /agent/api/danes).
--- MEJA CASA: samo racuni, ustvarjeni pred 30. 11. 2026 07:08 UTC (07:06 live + 2 min za staro instanco). Od takrat vsak nov racun dobi vrstico ze ob nastanku
--- (samodejnoSledenjeUradnim, index.js), zato pri novejsih manjkajoca vrstica pomeni, da je uporabnik Outly odsledil; te ga migracija ne sme prijaviti znova.
+-- MEJA CASA: samo racuni, ustvarjeni pred 30. 11. 2026 07:08 UTC (07:06 live + 2 min za staro instanco). Od takrat koda nov racun prijavi ze ob nastanku
+-- (samodejnoSledenjeUradnim, index.js; best-effort: ob napaki ali izteku casa ostane brez vrstice), pri novejsih pa je manjkajoca vrstica lahko odsleditev.
+-- ODSLEDITEV: kdor ima v zvoncu obvestilo o dogodku tega uradnega kluba in mu ne sledi, je odsledil, zato ga ne prijavimo. Odsleditve brez prejetega obvestila se ne vidi.
 -- Uradni profil = klub z is_official = TRUE (037), viden (ne hidden) in ne demo. Za vsak par (racun, uradni klub) vrstica v club_follows s samodejno = TRUE;
 -- ON CONFLICT DO NOTHING: obstojece vrstice (prava izbira, samodejno = FALSE) se NE spremenijo. Brez UPDATE, DELETE, ALTER. Obvestil NE ustvari in ne poslje pusha.
--- Brez uradnega kluba vstavi nic. Ponovni zagon ne naredi nic (PK club_id, user_id). Novejsi racuni sledijo ob nastanku (zgoraj).
--- POZOR: zgodovine odsledenja ni, zato tisti z racunom izpred 30. 11. 2026 07:08 UTC, ki so Outly ze odsledili, z migracijo spet sledijo (brez pusha, z zvoncem).
--- POT NAZAJ: najprej migracija `DELETE FROM club_follows WHERE samodejno AND club_id IN (uradni klubi)` (samodejne vrstice so locene od izbranih), SELE NATO revert kode ali Render Rollback:
--- stara koda (brez filtra samodejno) bi namrec poslala push vsem preostalim sledilcem (docs/STATE.md, past 077/078). Kopija baze v R2 ni potrebna (ne spreminja in ne brise).
+-- Brez uradnega kluba vstavi nic. Ponovni zagon vstavi vse manjkajoce pare, tudi tistim, ki so medtem odsledili brez obvestila: rocno je NE poganjaj.
+-- FOR KEY SHARE OF u: racun, izbrisan med migracijo, se preskoci (sicer 23503 in padel deploy).
+-- PRED MERGE-OM obvezna rocna »Varnostna kopija baze« (skill podatkovna-migracija, tocka 6).
+-- POT NAZAJ (1), umik samo 078 (created_at in uporabljen sta NOW() iste transakcije; po obnovi baze iz kopije ne velja), kot nova migracija:
+--   DELETE FROM club_follows f USING schema_migrations m WHERE m.datoteka = '078_samodejno_vpis_uradni.sql' AND f.samodejno AND f.created_at = m.uporabljen;
+-- POT NAZAJ (2), umik cele funkcije (#439); izbris vseh samodejnih vrstic zajame tudi nove racune, ki jih vpisuje koda. Vrstni red:
+-- (a) v kodi izklopi samodejni vpis, filter pusha ostane; (b) ko je to zivo, migracija `DELETE FROM club_follows WHERE samodejno`; (c) sele nato odstrani filter ali Rollback.
 -- lock_timeout 800 ms kot 068-077 (migrate.js ob izteku ponovi).
 
 SET LOCAL lock_timeout = '800ms';
@@ -4147,6 +4151,8 @@ BEGIN
     FROM clubs c CROSS JOIN users u
     WHERE c.is_official AND NOT c.hidden AND NOT c.is_demo
       AND u.created_at < TIMESTAMPTZ '2026-11-30 07:08:00+00'
+      AND NOT EXISTS (SELECT 1 FROM club_event_notifications o JOIN events e ON e.id = o.event_id WHERE o.user_id = u.id AND e.club_id = c.id)
+    FOR KEY SHARE OF u
     ON CONFLICT (club_id, user_id) DO NOTHING;
     GET DIAGNOSTICS n = ROW_COUNT;
     RAISE NOTICE '078: dodanih vrstic club_follows (uradni profil Outly, samodejno): %', n;
@@ -4493,7 +4499,7 @@ INSERT INTO schema_migrations (datoteka, odtis) VALUES
     ('075_sken_prenosi.sql', '5f099b7f1db5147f'),
     ('076_sken_opozorila_poslana.sql', '121d51c5813608f2'),
     ('077_club_follows_samodejno.sql', '2f0a7e1fee383187'),
-    ('078_samodejno_vpis_uradni.sql', 'b7a5a2992277f422'),
+    ('078_samodejno_vpis_uradni.sql', '25bea9188a4a5659'),
     ('080_workspace.sql', '8b7fac99d3423eb7'),
     ('081_workspace_podnaloge.sql', 'bd8c760ae005938d'),
     ('082_workspace_obvestila.sql', 'cc73dd829ecd14d9'),

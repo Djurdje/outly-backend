@@ -5,10 +5,13 @@
  * Brez strezniskega procesa (samo SQL): vrstice za vse pare (racun, uradni klub), viden in ne demo, s samodejno = TRUE; obstojeca izbrana vrstica (FALSE)
  * ostane; brez obvestil; ponovni zagon ne naredi nic; brez uradnega kluba nic; migracija ne vsebuje ALTER/UPDATE/DELETE.
  * Meja: samo racuni, ustvarjeni pred 30. 11. 2026 07:08 UTC (od #439 nov racun sledi ob nastanku, zato pri novejsih manjkajoca vrstica pomeni odsleditev).
+ * Sled odsleditve: obvestilo o dogodku uradnega kluba brez vrstice sledenja = ne prijavi. Socasen izbris racuna ne podre migracije.
+ * Zapisani DELETE iz glave (umik samo 078) izbrise natanko vrstice migracije.
  * Obnasanje push/zvonec samodejnih sledilcev testira test_samodejno_sledenje.js (077 + koda).
  */
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { Pool } = require("pg");
 const DB = process.env.DATABASE_URL;
 if (!DB) { console.error("DATABASE_URL manjka"); process.exit(1); }
@@ -58,6 +61,67 @@ function assert(cond, msg, extra) { if (cond) { ok++; console.log("  ✓", msg);
     assert(JSON.stringify(sf) === "[true]", "(b) racun po meji z vrstico samodejno = TRUE: nespremenjen", sf);
     assert(JSON.stringify(sg) === "[true]", "(c) racun pred mejo brez vrstice: prijavljen s samodejno = TRUE", sg);
     assert(JSON.stringify(sh) === "[true]" && si.length === 0, "meja: 07:07:59 prijavljen, 07:08:00 ne", { h: sh, i: si });
+
+    const vrstice = async () => (await pool.query("SELECT u.username AS u, f.club_id AS k, f.samodejno AS s FROM club_follows f JOIN users u ON u.id = f.user_id ORDER BY 1, 2")).rows;
+    const par = async (u, k) => (await vrstice()).filter((r) => r.u === u && Number(r.k) === k).map((r) => r.s);
+    const nov = async (u, cas) => (await pool.query("INSERT INTO users (email, username, email_verified, created_at) VALUES ($1 || '@outly.si', $1, true, $2) RETURNING id", [u, cas])).rows[0].id;
+    const dogodek = async (klub) => (await pool.query("INSERT INTO events (title, start_at, club_id, status) VALUES ('D', NOW(), $1, 'published') RETURNING id", [klub])).rows[0].id;
+    const obvesti = (uid, ev) => pool.query("INSERT INTO club_event_notifications (user_id, event_id) VALUES ($1, $2)", [uid, ev]);
+
+    console.log("\n# Sled odsleditve v zvoncu");
+    const uradni = await dogodek(1), drug = await dogodek(2);
+    await obvesti(await nov("ja", PRED), uradni);
+    await obvesti(await nov("jb", PRED), drug);
+    const jc1 = await nov("jc1", PRED), jc2 = await nov("jc2", PRED);
+    await obvesti(jc1, uradni); await obvesti(jc2, uradni);
+    await pool.query("INSERT INTO club_follows (club_id, user_id, samodejno) VALUES (1, $1, TRUE), (1, $2, FALSE)", [jc1, jc2]);
+    await pool.query("UPDATE clubs SET is_official = TRUE WHERE id = 2");
+    const jd = await nov("jd", PRED);
+    await obvesti(jd, uradni);
+    await pool.query(sql);
+    assert((await par("ja", 1)).length === 0, "(a) obvestilo uradnega kluba brez vrstice (odsledil): ne prijavi", await par("ja", 1));
+    assert(JSON.stringify(await par("jb", 1)) === "[true]", "(b) obvestilo drugega kluba: sledi", await par("jb", 1));
+    assert(JSON.stringify([await par("jc1", 1), await par("jc2", 1)]) === "[[true],[false]]", "(c) obvestilo in vrstica: nespremenjena");
+    assert((await par("jd", 1)).length === 0 && JSON.stringify(await par("jd", 2)) === "[true]", "(d) dva uradna kluba: vpis samo v tistega brez obvestila", [await par("jd", 1), await par("jd", 2)]);
+    await pool.query("UPDATE clubs SET is_official = FALSE WHERE id = 2");
+
+    console.log("\n# Umik samo 078: zapisani DELETE iz glave");
+    await pool.query("DELETE FROM club_follows");
+    await nov("k1", PRED);
+    const odtis = crypto.createHash("sha256").update(sql).digest("hex").slice(0, 16);
+    const telo = sql.replace(/^\s*(BEGIN|COMMIT)\s*;\s*$/gm, "");
+    await pool.query(`BEGIN; ${telo}
+      INSERT INTO schema_migrations (datoteka, odtis) VALUES ('078_samodejno_vpis_uradni.sql', '${odtis}') ON CONFLICT (datoteka) DO UPDATE SET uporabljen = NOW(); COMMIT;`);
+    const k2 = await nov("k2", PO);
+    await pool.query("INSERT INTO club_follows (club_id, user_id, samodejno) VALUES (1, $1, TRUE)", [k2]);
+    const izbris = (sql.match(/^--\s+(DELETE FROM club_follows f USING schema_migrations m .*;)$/m) || [])[1];
+    assert(!!izbris, "glava 078 vsebuje DELETE za umik samo 078");
+    if (izbris) {
+      await pool.query(izbris);
+      assert((await par("k1", 1)).length === 0 && JSON.stringify(await par("k2", 1)) === "[true]", "izgine samo vrstica migracije, samodejna vrstica novega racuna ostane", await vrstice());
+    }
+
+    console.log("\n# Socasen izbris racuna ne podre migracije");
+    await pool.query("DELETE FROM club_follows");
+    const x = await nov("x", PRED);
+    const a = await pool.connect(), b = await pool.connect();
+    try {
+      const pid = (await b.query("SELECT pg_backend_pid() AS p")).rows[0].p;
+      await a.query("BEGIN");
+      await a.query("DELETE FROM users WHERE id = $1", [x]);
+      let konec = false, napaka = null;
+      const teci = b.query(sql).catch((e) => { napaka = e.code; }).finally(() => { konec = true; });
+      let caka = false;
+      while (!caka && !konec) caka = (await n("SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'", [pid])) === 1;
+      await a.query("COMMIT");
+      await teci;
+      await b.query("ROLLBACK");
+      assert(caka, "migracija je cakala na zaklep izbrisanega racuna");
+      assert(napaka === null, "migracija uspe (brez 23503)", napaka);
+      assert((await n("SELECT COUNT(*)::int AS n FROM club_follows WHERE user_id = $1", [x])) === 0 && (await n("SELECT COUNT(*)::int AS n FROM club_follows")) > 0, "vrstice za izbrisani racun ni, ostali vpisani");
+    } finally {
+      a.release(); b.release();
+    }
 
     console.log("\n# Ponovni zagon ne naredi nic");
     const pred = (await pool.query("SELECT club_id, user_id, samodejno FROM club_follows ORDER BY 1, 2")).rows;
