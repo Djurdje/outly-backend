@@ -292,8 +292,21 @@ const pushServer = http.createServer((req, res) => {
     odgovor.umrla = 410;
     const Dn = await novaNaloga("luka", { title: "Skrivni naslov", assignee_user_ids: [ID.ana, ID.bor] });
     const vrsticaD = await pocakaj(() => log.split("\n").find((x) => x.includes(`naloga ${Dn.id}:`)));
-    assert(vrsticaD && /obvestil 2, brez naprave 1, naprav: sprejelo 1, neveljavnih 1 \(pobrisane\), napak 0$/.test(vrsticaD.trim()), "dnevnik: stevila po nalogi", vrsticaD);
+    assert(vrsticaD && /obvestil 2, brez naprave 1, naprav: sprejelo 1, neveljavnih 1, napak 0, preskocenih 0$/.test(vrsticaD.trim()), "dnevnik: stevila po nalogi", vrsticaD);
     assert(!/Skrivni naslov|ziva|umrla|@/.test(vrsticaD || "@"), "dnevnik: brez naslova naloge, naprave in imen", vrsticaD);
+    // Vec skupin po 10: naprave, odjavljene med posiljanjem, so »preskocene«; vrstica s stevili je tudi, ce posiljanje sredi dela pade.
+    const vrste = [], belezi = { log: (x) => vrste.push(x), error: (...x) => vrste.push(x.join(" ")) };
+    const zNapravami = async (poslji) => {
+      await pool.query("DELETE FROM workspace_push_subscriptions WHERE user_id=$1", [ID.ana]); vrste.length = 0;
+      for (let i = 0; i < 12; i++) await pool.query("INSERT INTO workspace_push_subscriptions (user_id, endpoint, p256dh, auth) VALUES ($1,$2,$3,$4)", [ID.ana, `${IZVOR}/s${i}`, Z1.telo.keys.p256dh, Z1.telo.keys.auth]);
+      const o = require("../workspace_obvestila").ustvari({ pool, push: { javniKljuc: "x", poslji }, log: belezi });
+      o.sprozi({ nalogaId: Dn.id, razdelekId: S, kdo: ID.luka, dogodki: [{ kind: "assigned", komu: [ID.ana] }] }); await o.pocakaj(); return vrste.join("\n");
+    };
+    let vr = await zNapravami(async () => { await pool.query("DELETE FROM workspace_push_subscriptions WHERE endpoint IN ($1,$2)", [IZVOR + "/s10", IZVOR + "/s11"]); return "ok"; });
+    assert(/sprejelo 10, neveljavnih 0, napak 0, preskocenih 2$/.test(vr), "dnevnik: odjavljene med posiljanjem so preskocene", vr);
+    let klicov = 0; vr = await zNapravami(async () => { if (++klicov > 10) throw new Error("padec"); return "ok"; });
+    assert(/posiljanje prekinjeno: padec/.test(vr) && /sprejelo 10, .*preskocenih 2$/.test(vr), "dnevnik: padec sredi posiljanja, stevila so vseeno zapisana", vr);
+    await pool.query("DELETE FROM workspace_push_subscriptions WHERE user_id=$1", [ID.ana]);
     await api("DELETE", `/workspace/tasks/${Dn.id}`, T.luka);
 
     // Vgrajeni fetch (undici) za vsak nov streznik trajno obdrzi ~20 kB; naslov poda uporabnik, zato posiljanje ne sme iti skozenj.

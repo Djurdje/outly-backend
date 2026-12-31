@@ -15,7 +15,7 @@
  * Nikoli tistemu, ki je dejanje naredil. Prejemnik mora imeti dostop do razdelka OB POSILJANJU in ob branju (vrstica v workspace_access ali vloga admin).
  *
  * Zanesljivost: `sprozi` se klice PO commitu dejanja, brez await, in nikoli ne vrze: izpad obvestil ne podre in ne upocasni dela z nalogami.
- * Samo glavni pool, nikoli skenPool. V dnevnik ne gre naslov naprave, ne kljuc, ne besedilo; po vsakem posiljanju ena vrstica s stevili (`posljiPush`).
+ * Samo glavni pool, nikoli skenPool. V dnevnik ne gre naslov naprave, ne kljuc, ne besedilo; po vsakem posiljanju ena vrstica s stevili (`posljiPush`; ni je, ce ni prejemnika ali je push izklopljen).
  */
 const PASMO = "Europe/Ljubljana";
 const NAJVEC_PRIKAZ = 50, NAJVEC_NAPRAV = 10, NAJVEC_PREJEMNIKOV = 50, NAJVEC_ROKOV = 500, HRANI_DNI = 90;
@@ -68,34 +68,39 @@ function ustvari({ pool, push, log = console }) {
 
   // Poslje push za ze zapisane vrstice zvoncka; 404/410 -> naprava se pobrise. Dostop, lastnik naprave in kljuca se preberejo TIK PRED vsako skupino
   // (prejsnja lahko na pocasnem strezniku visi do 10 s, vmes je dostop lahko odvzet ali naprava prevzeta).
-  // `kaj` = oznaka za dnevnik (»naloga 47«). Vrstica s stevili pove, ali je obvestilo ostalo brez naprave ali ga je zavrnil Apple/Google (31. 12. 2026: prej se to ni videlo nikjer).
+  // `kaj` = oznaka za dnevnik (»naloga 47«). Vrstica s stevili pove, ali je obvestilo ostalo brez naprave ali ga je zavrnil Apple/Google (31. 12. 2026: prej se to ni videlo nikjer);
+  // zapise se tudi, ce posiljanje sredi dela pade. Preskocena = naprava je bila vmes odjavljena ali prevzeta, dostop odvzet ali naloga spet odprta. Nikoli ne vrze.
   async function posljiPush(ids, kaj) {
     if (!push.javniKljuc || !ids.length) return;
     const izidi = { ok: 0, neveljavna: 0, napaka: 0 };
-    const pari = (await kratko((c) => c.query(
-      `SELECT n.id AS n, d.id AS d FROM workspace_notifications n JOIN workspace_push_subscriptions d ON d.user_id = n.user_id WHERE n.id = ANY($1::int[]) ORDER BY n.id, d.id`, [ids]))).rows;
-    for (let i = 0; i < pari.length; i += SKUPINA) {
-      const del = pari.slice(i, i + SKUPINA), zacetek = new Date();
-      const posiljke = await kratko(async (c) => {
-        const r = (await c.query(
-          `SELECT n.id, n.user_id, n.kind, n.task_id, t.title, s.name AS razdelek, ua.username AS kdo, p.body AS besedilo, d.id AS naprava, d.endpoint, d.p256dh, d.auth
-             ${VIDNA_OD} JOIN workspace_push_subscriptions d ON d.user_id = n.user_id ${VIDNA_KJER}
-             AND (n.id, d.id) IN (SELECT * FROM unnest($1::int[], $2::int[])) ORDER BY n.id, d.id`, [del.map((x) => x.n), del.map((x) => x.d)])).rows;
-        const stevila = new Map();
-        for (const v of r) { if (!stevila.has(v.user_id)) stevila.set(v.user_id, await neprebranih(c, v.user_id)); v.unread = stevila.get(v.user_id); }
-        return r;
-      });
-      const mrtve = new Set();
-      await Promise.all(posiljke.map(async (v) => {
-        const kdo = v.kdo ? "@" + v.kdo : "", izsek = skrajsaj(v.besedilo, IZSEK);
-        const body = v.kind === "due" ? `${v.title} · ${v.razdelek}` : [kdo, v.title].filter(Boolean).join(": ") + (izsek ? `\n${izsek}` : "");
-        const r = await push.poslji(v, { title: NASLOVI[v.kind], body, task_id: v.task_id, id: v.id, unread: v.unread }, v.kind === "due" ? { ttl: doPolnoci(new Date()) } : {});
-        izidi[r]++;
-        if (r === "neveljavna") mrtve.add(v.naprava);
-      }));
-      if (mrtve.size) await kratko((c) => c.query("DELETE FROM workspace_push_subscriptions WHERE id = ANY($1::int[]) AND last_seen_at <= $2", [[...mrtve], zacetek]));
-    }
-    log.log(`[workspace-obvestila] ${kaj}: obvestil ${ids.length}, brez naprave ${ids.length - new Set(pari.map((x) => x.n)).size}, naprav: sprejelo ${izidi.ok}, neveljavnih ${izidi.neveljavna} (pobrisane), napak ${izidi.napaka}`);
+    let pari = [];
+    try {
+      pari = (await kratko((c) => c.query(
+        `SELECT n.id AS n, d.id AS d FROM workspace_notifications n JOIN workspace_push_subscriptions d ON d.user_id = n.user_id WHERE n.id = ANY($1::int[]) ORDER BY n.id, d.id`, [ids]))).rows;
+      for (let i = 0; i < pari.length; i += SKUPINA) {
+        const del = pari.slice(i, i + SKUPINA), zacetek = new Date();
+        const posiljke = await kratko(async (c) => {
+          const r = (await c.query(
+            `SELECT n.id, n.user_id, n.kind, n.task_id, t.title, s.name AS razdelek, ua.username AS kdo, p.body AS besedilo, d.id AS naprava, d.endpoint, d.p256dh, d.auth
+               ${VIDNA_OD} JOIN workspace_push_subscriptions d ON d.user_id = n.user_id ${VIDNA_KJER}
+               AND (n.id, d.id) IN (SELECT * FROM unnest($1::int[], $2::int[])) ORDER BY n.id, d.id`, [del.map((x) => x.n), del.map((x) => x.d)])).rows;
+          const stevila = new Map();
+          for (const v of r) { if (!stevila.has(v.user_id)) stevila.set(v.user_id, await neprebranih(c, v.user_id)); v.unread = stevila.get(v.user_id); }
+          return r;
+        });
+        const mrtve = new Set();
+        await Promise.all(posiljke.map(async (v) => {
+          const kdo = v.kdo ? "@" + v.kdo : "", izsek = skrajsaj(v.besedilo, IZSEK);
+          const body = v.kind === "due" ? `${v.title} · ${v.razdelek}` : [kdo, v.title].filter(Boolean).join(": ") + (izsek ? `\n${izsek}` : "");
+          const r = await push.poslji(v, { title: NASLOVI[v.kind], body, task_id: v.task_id, id: v.id, unread: v.unread }, v.kind === "due" ? { ttl: doPolnoci(new Date()) } : {});
+          izidi[r]++;
+          if (r === "neveljavna") mrtve.add(v.naprava);
+        }));
+        if (mrtve.size) await kratko((c) => c.query("DELETE FROM workspace_push_subscriptions WHERE id = ANY($1::int[]) AND last_seen_at <= $2", [[...mrtve], zacetek]));
+      }
+    } catch (e) { log.error(`[workspace-obvestila] ${kaj}: posiljanje prekinjeno:`, (e && (e.code || e.message)) || "napaka"); }
+    const preskocenih = pari.length - izidi.ok - izidi.neveljavna - izidi.napaka;
+    log.log(`[workspace-obvestila] ${kaj}: obvestil ${ids.length}, brez naprave ${ids.length - new Set(pari.map((x) => x.n)).size}, naprav: sprejelo ${izidi.ok}, neveljavnih ${izidi.neveljavna}, napak ${izidi.napaka}, preskocenih ${preskocenih}`);
   }
 
   // dogodki: [{ kind, komu: [userId, ...] | "vodje", postId? }]; kdo = kdor je dejanje naredil (obvestila ne dobi).
@@ -223,8 +228,8 @@ function ustvari({ pool, push, log = console }) {
         // »vklopljena«, obvestil pa ne bi bilo. Brez odgovora v roku: 201, mrtev naslov se pobrise naknadno (naslednje odprtje strani ga spet preveri).
         const preverba = push.poslji({ endpoint, ...k }, { title: "Obvestila so vklopljena", body: "Na to napravo bodo prihajala obvestila delovnega prostora Outly." }, { ttl: 600 }).then(async (izid) => {
           if (izid !== "neveljavna") return true;
-          log.log("[workspace-obvestila] prijava naprave: naslov ne velja vec, naprava ni shranjena");
           await kratko((c) => c.query("DELETE FROM workspace_push_subscriptions WHERE endpoint = $1 AND user_id = $2 AND p256dh = $3 AND auth = $4", [endpoint, uid, k.p256dh, k.auth]));
+          log.log("[workspace-obvestila] prijava naprave: naslov ne velja vec, naprava ni shranjena");
           return false;
         }).catch((e) => { log.error("[workspace-obvestila] mrtva naprava ni pobrisana:", (e && (e.code || e.message)) || "napaka"); return false; });
         let casovnik;
