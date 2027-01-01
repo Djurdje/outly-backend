@@ -69,6 +69,7 @@ const pushServer = http.createServer((req, res) => {
     prejeto.push({ ime, telo: Buffer.concat(k), glave: req.headers, metoda: req.method });
     const st = odgovor[ime] || 201;
     if (st === "molci") return;
+    if (st === "pozno410") return void setTimeout(() => { res.writeHead(410); res.end(); }, 4000);
     res.writeHead(st, st === 302 ? { location: IZVOR + "/preusmerjeno" } : {}); res.end("razlog");
   });
 });
@@ -272,6 +273,41 @@ const pushServer = http.createServer((req, res) => {
     assert(r.status === 409 && r.body.error === "device_taken" && (await nap("vztrajna"))?.user_id === ID.ana, "tuja naprava z drugimi kljuci: 409, lastnik ostane", r);
     const novaK = naprava("x").telo.keys; r = await api("POST", "/workspace/push/subscriptions", T.ana, { endpoint: V.telo.endpoint, keys: novaK });
     assert(r.status === 201 && (await pool.query("SELECT auth FROM workspace_push_subscriptions WHERE endpoint=$1", [V.telo.endpoint])).rows[0].auth === novaK.auth, "svoja naprava z novimi kljuci: posodobljena");
+
+    // 31. 12. 2026: naslov naprave je pri Applu/Googlu mrtev, brskalnik pa ga ob odprtju strani spet prijavi. Prej 201 in »vklopljena«, obvestil pa ni bilo.
+    const vrstD = async (e) => (await pool.query("SELECT COUNT(*)::int AS n FROM workspace_push_subscriptions WHERE endpoint=$1", [IZVOR + "/" + e])).rows[0].n;
+    const M = naprava("mrtva"); odgovor.mrtva = 410;
+    r = await api("POST", "/workspace/push/subscriptions", T.ana, M.telo);
+    assert(r.status === 410 && r.body.error === "subscription_gone" && await vrstD("mrtva") === 0, "mrtev naslov: 410 subscription_gone, naprava se ne shrani", r);
+    odgovor.mrtva = 404; r = await api("POST", "/workspace/push/subscriptions", T.ana, M.telo); assert(r.status === 410 && await vrstD("mrtva") === 0, "404 enako kot 410", r);
+    odgovor.mrtva = 500; r = await api("POST", "/workspace/push/subscriptions", T.ana, M.telo); assert(r.status === 201 && await vrstD("mrtva") === 1, "zacasna napaka: naprava ostane", r);
+    const Mo = naprava("molcecaprijava"); odgovor.molcecaprijava = "molci"; const tMo = Date.now();
+    r = await api("POST", "/workspace/push/subscriptions", T.ana, Mo.telo); assert(r.status === 201 && Date.now() - tMo < 5000 && await vrstD("molcecaprijava") === 1, "streznik za obvestila molci: prijava ne caka vec kot nekaj sekund", Date.now() - tMo);
+    const Po = naprava("pozna"); odgovor.pozna = "pozno410"; r = await api("POST", "/workspace/push/subscriptions", T.ana, Po.telo);
+    assert(r.status === 201 && await pocakaj(async () => (await vrstD("pozna")) === 0), "mrtev naslov po roku: naprava se pobrise naknadno", r);
+
+    // Dnevnik: samo stevila in stevilka naloge, da se neprejeto obvestilo da pojasniti brez branja baze.
+    await pool.query("DELETE FROM workspace_push_subscriptions WHERE user_id = ANY($1::int[])", [[ID.ana, ID.bor]]);
+    const Z1 = naprava("ziva"), Z2 = naprava("umrla"); for (const x of [Z1, Z2]) await api("POST", "/workspace/push/subscriptions", T.ana, x.telo);
+    odgovor.umrla = 410;
+    const Dn = await novaNaloga("luka", { title: "Skrivni naslov", assignee_user_ids: [ID.ana, ID.bor] });
+    const vrsticaD = await pocakaj(() => log.split("\n").find((x) => x.includes(`naloga ${Dn.id}:`)));
+    assert(vrsticaD && /obvestil 2, brez naprave 1, naprav: sprejelo 1, neveljavnih 1, napak 0, preskocenih 0$/.test(vrsticaD.trim()), "dnevnik: stevila po nalogi", vrsticaD);
+    assert(!/Skrivni naslov|ziva|umrla|@/.test(vrsticaD || "@"), "dnevnik: brez naslova naloge, naprave in imen", vrsticaD);
+    // Vec skupin po 10: naprave, odjavljene med posiljanjem, so »preskocene«; vrstica s stevili je tudi, ce posiljanje sredi dela pade.
+    const vrste = [], belezi = { log: (x) => vrste.push(x), error: (...x) => vrste.push(x.join(" ")) };
+    const zNapravami = async (poslji) => {
+      await pool.query("DELETE FROM workspace_push_subscriptions WHERE user_id=$1", [ID.ana]); vrste.length = 0;
+      for (let i = 0; i < 12; i++) await pool.query("INSERT INTO workspace_push_subscriptions (user_id, endpoint, p256dh, auth) VALUES ($1,$2,$3,$4)", [ID.ana, `${IZVOR}/s${i}`, Z1.telo.keys.p256dh, Z1.telo.keys.auth]);
+      const o = require("../workspace_obvestila").ustvari({ pool, push: { javniKljuc: "x", poslji }, log: belezi });
+      o.sprozi({ nalogaId: Dn.id, razdelekId: S, kdo: ID.luka, dogodki: [{ kind: "assigned", komu: [ID.ana] }] }); await o.pocakaj(); return vrste.join("\n");
+    };
+    let vr = await zNapravami(async () => { await pool.query("DELETE FROM workspace_push_subscriptions WHERE endpoint IN ($1,$2)", [IZVOR + "/s10", IZVOR + "/s11"]); return "ok"; });
+    assert(/sprejelo 10, neveljavnih 0, napak 0, preskocenih 2$/.test(vr), "dnevnik: odjavljene med posiljanjem so preskocene", vr);
+    let klicov = 0; vr = await zNapravami(async () => { if (++klicov > 10) throw new Error("padec"); return "ok"; });
+    assert(/posiljanje prekinjeno: padec/.test(vr) && /sprejelo 10, .*preskocenih 2$/.test(vr), "dnevnik: padec sredi posiljanja, stevila so vseeno zapisana", vr);
+    await pool.query("DELETE FROM workspace_push_subscriptions WHERE user_id=$1", [ID.ana]);
+    await api("DELETE", `/workspace/tasks/${Dn.id}`, T.luka);
 
     // Vgrajeni fetch (undici) za vsak nov streznik trajno obdrzi ~20 kB; naslov poda uporabnik, zato posiljanje ne sme iti skozenj.
     const pravi = globalThis.fetch; let klicev = 0; globalThis.fetch = () => { klicev++; throw new Error("fetch"); };
